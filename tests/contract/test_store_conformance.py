@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import uuid
 from pathlib import Path
 
 import pytest
@@ -18,12 +20,37 @@ def _unit_vec(index: int, dim: int = 8) -> list[float]:
     return vec
 
 
-@pytest.fixture(params=["memory", "embedded"])
+@pytest.fixture(params=["memory", "embedded", "qdrant", "postgres"])
 async def store(request: pytest.FixtureRequest, tmp_path: Path) -> Store:
     if request.param == "memory":
         adapter: Store = InMemoryStore()
-    else:
+    elif request.param == "embedded":
         adapter = EmbeddedStore(tmp_path / "anchor_store.db")
+    elif request.param == "qdrant":
+        pytest.importorskip("qdrant_client")
+        from anchor.store.qdrant import QdrantStore
+
+        adapter = QdrantStore(
+            tmp_path / "anchor_store.db",
+            url=os.environ.get("ANCHOR_TEST_QDRANT_URL", ":memory:"),
+            qdrant_collection=f"anchor_test_{uuid.uuid4().hex[:8]}",
+            embedding_dim=8,
+        )
+    else:
+        dsn = os.environ.get("ANCHOR_TEST_POSTGRES_DSN")
+        if not dsn:
+            pytest.skip("set ANCHOR_TEST_POSTGRES_DSN to run the PostgreSQL conformance suite")
+        pytest.importorskip("psycopg")
+        from anchor.store.postgres import PostgresPgvectorStore
+
+        adapter = PostgresPgvectorStore(dsn, embedding_dim=8)
+        await adapter.initialize()
+        async with adapter._conn() as conn:
+            for table in ("anchor_chunks", "anchor_documents", "anchor_generations", "anchor_collections"):
+                await conn.execute(f"DELETE FROM {table}")
+        yield adapter
+        await adapter.close()
+        return
     await adapter.initialize()
     yield adapter
     await adapter.close()
@@ -265,3 +292,110 @@ async def test_store_deletions_by_document_source_and_owner(store: Store) -> Non
     assert await store.delete_by_source("t1", "kb", "src/a.txt") == 2
     assert await store.delete_by_owner("t1", "kb", "u1") == 1
     assert await store.list_documents("t1", "kb") == []
+
+
+@pytest.mark.contract
+async def test_store_erasure_and_acl_apply_to_all_generations(store: Store) -> None:
+    col = await store.ensure_collection("t9", "kb")
+    gen1 = col.active_generation_id
+    acl = ACL(visibility="public", owner_id="carol")
+    doc = DocumentRecord(
+        document_id="dc",
+        tenant_id="t9",
+        collection_id="kb",
+        generation_id=gen1,
+        source_uri="carol.md",
+        display_name="Carol",
+        content_hash="hc",
+        acl=acl,
+    )
+    chunk = ChunkRecord(
+        chunk_id="cc",
+        tenant_id="t9",
+        collection_id="kb",
+        generation_id=gen1,
+        document_id="dc",
+        text="Carol penicillin allergy record",
+        display_name="Carol",
+        acl=acl,
+        embedding=_unit_vec(3),
+    )
+    await store.upsert_document_and_chunks(doc, [chunk])
+    gen2 = await store.create_generation("t9", "kb")
+    await store.upsert_document_and_chunks(
+        doc.model_copy(update={"generation_id": gen2.generation_id}),
+        [chunk.model_copy(update={"generation_id": gen2.generation_id})],
+        generation_id=gen2.generation_id,
+    )
+    await store.activate_generation("t9", "kb", gen2.generation_id)
+    chunks = await store.get_document_chunks("t9", "kb", "dc")
+    assert [c.chunk_id for c in chunks] == ["cc"]
+
+    assert await store.delete_by_owner("t9", "kb", "carol") == 1
+    await store.rollback_generation("t9", "kb", gen1)
+    anyone = Principal(tenant_id="t9", user_id="x")
+    assert await store.search_sparse(tenant_id="t9", collection_id="kb", query="penicillin", principal=anyone) == []
+    assert (
+        await store.search_dense(
+            tenant_id="t9", collection_id="kb", query_embedding=_unit_vec(3), principal=anyone
+        )
+        == []
+    )
+    assert await store.get_document("t9", "kb", "dc") is None
+
+
+@pytest.mark.contract
+async def test_store_purge_generations_keeps_requested_history(store: Store) -> None:
+    await store.ensure_collection("t8", "kb")
+    gens = []
+    for _ in range(3):
+        g = await store.create_generation("t8", "kb")
+        await store.activate_generation("t8", "kb", g.generation_id)
+        gens.append(g.generation_id)
+    purged = await store.purge_generations("t8", "kb", keep_retired=1)
+    assert purged >= 2
+    remaining = {g.generation_id for g in await store.list_generations("t8", "kb")}
+    assert gens[-1] in remaining and gens[-2] in remaining
+    assert gens[0] not in remaining
+
+
+@pytest.mark.contract
+async def test_store_dense_index_sees_updates_immediately(store: Store) -> None:
+    col = await store.ensure_collection("t7", "kb")
+    principal = Principal(tenant_id="t7", user_id="u")
+    for i in range(3):
+        acl = ACL(visibility="public")
+        await store.upsert_document_and_chunks(
+            DocumentRecord(
+                document_id=f"d{i}",
+                tenant_id="t7",
+                collection_id="kb",
+                generation_id=col.active_generation_id,
+                source_uri=f"{i}.md",
+                display_name=str(i),
+                content_hash=str(i),
+                acl=acl,
+            ),
+            [
+                ChunkRecord(
+                    chunk_id=f"c{i}",
+                    tenant_id="t7",
+                    collection_id="kb",
+                    generation_id=col.active_generation_id,
+                    document_id=f"d{i}",
+                    text=f"vector doc {i}",
+                    display_name=str(i),
+                    acl=acl,
+                    embedding=_unit_vec(i),
+                )
+            ],
+        )
+        hits = await store.search_dense(
+            tenant_id="t7", collection_id="kb", query_embedding=_unit_vec(i), principal=principal, top_k=1
+        )
+        assert hits[0].chunk.chunk_id == f"c{i}"
+    await store.delete_document("t7", "kb", "d2")
+    hits = await store.search_dense(
+        tenant_id="t7", collection_id="kb", query_embedding=_unit_vec(2), principal=principal, top_k=5
+    )
+    assert all(h.chunk.chunk_id != "c2" for h in hits)

@@ -67,13 +67,22 @@ class RedisCacheBackend:
         payload: dict[str, Any],
         ttl_s: int,
         max_entries: int,
+        tenant_id: str = "",
+        max_entries_per_tenant: int | None = None,
     ) -> None:
         skey = self._scope_hash_key(scope_key)
         ckey = self._col_set_key(collection_key)
         val = json.dumps({"embedding": embedding, "payload": payload})
-        await self._client.hset(skey, normalized_query, val)
-        await self._client.expire(skey, ttl_s)
-        await self._client.sadd(ckey, skey)
+        # Bound each scope: a full scope is reset rather than growing without limit.
+        per_scope_cap = max(1, min(max_entries, max_entries_per_tenant or max_entries))
+        if int(await self._client.hlen(skey)) >= per_scope_cap:
+            await self._client.delete(skey)
+        pipe = self._client.pipeline()
+        pipe.hset(skey, normalized_query, val)
+        pipe.expire(skey, ttl_s)
+        pipe.sadd(ckey, skey)
+        pipe.expire(ckey, ttl_s)
+        await pipe.execute()
 
     async def invalidate_collection(self, collection_key: str) -> int:
         ckey = self._col_set_key(collection_key)
@@ -84,11 +93,19 @@ class RedisCacheBackend:
         return int(deleted)
 
     async def flush_all(self) -> int:
-        keys = await self._client.keys(f"{self.prefix}:*")
-        if not keys:
-            return 0
-        return int(await self._client.delete(*keys))
+        deleted = 0
+        batch: list[str] = []
+        async for key in self._client.scan_iter(match=f"{self.prefix}:*", count=500):
+            batch.append(key)
+            if len(batch) >= 500:
+                deleted += int(await self._client.delete(*batch))
+                batch.clear()
+        if batch:
+            deleted += int(await self._client.delete(*batch))
+        return deleted
 
     async def stats(self) -> dict[str, Any]:
-        keys = await self._client.keys(f"{self.prefix}:scope:*")
-        return {"entries": len(keys), "backend": "redis"}
+        scopes = 0
+        async for _ in self._client.scan_iter(match=f"{self.prefix}:scope:*", count=500):
+            scopes += 1
+        return {"entries": scopes, "backend": "redis"}

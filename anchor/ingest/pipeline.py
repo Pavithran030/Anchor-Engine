@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass, field
 
 from asyncer import asyncify
 
 from anchor.core.config import PipelineConfig
+from anchor.core.errors import IngestionError
 from anchor.core.interfaces import Embedder, Store
 from anchor.core.models import DocumentInput, DocumentRecord
 from anchor.ingest.chunkers import chunk_parsed_document
@@ -31,6 +33,23 @@ class IngestResult:
     parser_tier_used: str = "text"
 
 
+def _document_fingerprint(doc: DocumentInput) -> str:
+    """Hash of everything besides content that must force a rewrite when it changes."""
+    payload = json.dumps(
+        {
+            "acl": doc.acl.model_dump(mode="json"),
+            "metadata": doc.metadata,
+            "display_name": doc.display_name,
+            "public_url": doc.public_url,
+            "source_uri": doc.source_uri,
+        },
+        sort_keys=True,
+        default=str,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
 class IngestionPipeline:
     """Orchestrates document parsing, quality gates, chunking, embedding, and atomic persistence."""
 
@@ -51,6 +70,13 @@ class IngestionPipeline:
         )
         self.ocr_fn = ocr_fn
 
+    @staticmethod
+    def derive_document_id(doc_input: DocumentInput) -> str:
+        """Stable document id derived from tenant, collection, and source URI."""
+        return "doc_" + hashlib.sha256(
+            f"{doc_input.tenant_id}|{doc_input.collection_id}|{doc_input.source_uri}".encode()
+        ).hexdigest()[:16]
+
     async def ingest_document(
         self,
         doc_input: DocumentInput,
@@ -66,21 +92,32 @@ class IngestionPipeline:
             else doc_input.content
         )
         content_hash = hashlib.sha256(raw_bytes).hexdigest()[:32]
-        document_id = doc_input.document_id or (
-            "doc_" + hashlib.sha256(
-                f"{doc_input.tenant_id}|{doc_input.collection_id}|{doc_input.source_uri}".encode()
-            ).hexdigest()[:16]
-        )
+        document_id = doc_input.document_id or self.derive_document_id(doc_input)
+
+        # Enforce the size limit *before* any parser touches (or inflates) the payload.
+        if len(raw_bytes) > self.config.ingestion.max_file_bytes:
+            raise IngestionError(
+                f"Document size {len(raw_bytes)} bytes exceeds limit "
+                f"{self.config.ingestion.max_file_bytes} bytes"
+            )
 
         # Parse off the event loop (PDF/Office parsing can be CPU-bound)
-        parsed = await asyncify(parse_document_content)(
-            doc_input.content,
-            filename=doc_input.display_name or doc_input.source_uri,
-            mime_type=doc_input.mime_type,
-            pdf_cascade=list(self.config.ingestion.pdf.cascade),
-            ocr_dpi=self.config.ingestion.pdf.ocr_dpi,
-            ocr_fn=self.ocr_fn,
-        )
+        try:
+            parsed = await asyncify(parse_document_content)(
+                doc_input.content,
+                filename=doc_input.display_name or doc_input.source_uri,
+                mime_type=doc_input.mime_type,
+                pdf_cascade=list(self.config.ingestion.pdf.cascade),
+                ocr_dpi=self.config.ingestion.pdf.ocr_dpi,
+                ocr_fn=self.ocr_fn,
+                pdf_engine=self.config.ingestion.pdf.engine,
+            )
+        except IngestionError:
+            raise
+        except Exception as exc:
+            raise IngestionError(
+                f"Failed to parse document {doc_input.display_name!r}: {type(exc).__name__}"
+            ) from exc
 
         parsed, gate_report = apply_quality_gates(
             parsed, self.config.ingestion, raw_size_bytes=len(raw_bytes)
@@ -107,13 +144,23 @@ class IngestionPipeline:
                 chunks, document_title=doc_input.display_name, doc_gist=doc_gist
             )
 
-        # Idempotency check: skip re-embedding when all chunk IDs & source hashes match active store
-        existing_hashes = await self.store.get_existing_chunk_hashes(
-            doc_input.tenant_id, doc_input.collection_id, target_gen_id
+        # Idempotency: the per-chunk hash also covers the document ACL, metadata, and naming so a
+        # re-ingest that only tightens permissions is never skipped. The document's existing chunk
+        # set must match exactly, so a shrinking document never leaves stale chunks behind.
+        doc_fingerprint = _document_fingerprint(doc_input)
+        for chunk in chunks:
+            chunk.source_hash = hashlib.sha256(
+                f"{chunk.source_hash}|{doc_fingerprint}".encode()
+            ).hexdigest()[:32]
+        existing_chunks = await self.store.get_document_chunks(
+            doc_input.tenant_id,
+            doc_input.collection_id,
+            document_id,
+            generation_id=target_gen_id,
         )
-        all_unchanged = bool(chunks) and all(
-            existing_hashes.get(c.chunk_id) == c.source_hash for c in chunks
-        )
+        existing_map = {c.chunk_id: c.source_hash for c in existing_chunks}
+        new_map = {c.chunk_id: c.source_hash for c in chunks}
+        all_unchanged = bool(chunks) and existing_map == new_map
         if all_unchanged:
             return IngestResult(
                 document_id=document_id,

@@ -27,12 +27,44 @@ from anchor.core.models import (
     new_id,
 )
 from anchor.core.telemetry import TraceRecorder
-from anchor.generate.cascade import ProviderCascade
+from anchor.generate.cascade import CascadeResult, ProviderCascade, build_extractive_fallback
 from anchor.generate.prompts import build_grounded_messages, build_no_retrieval_messages
 from anchor.generate.verifier import ClaimCitationVerifier
 from anchor.retrieve.context import ContextBuilder
 from anchor.retrieve.hybrid import HybridRetriever
 from anchor.retrieve.router import AdaptiveQueryRouter
+
+
+def _trace_steps(traces: TraceRecorder, trace_id: str) -> list[TraceStep]:
+    trace = traces.get_trace(trace_id)
+    return list(trace.steps) if trace is not None else []
+
+
+_FOLLOWUP_MARKERS = frozenset(
+    {"it", "its", "that", "this", "these", "those", "they", "them", "their", "he", "she",
+     "his", "her", "there", "same", "above", "previous", "more", "else", "also"}
+)
+
+
+def condense_followup_query(query: str, history: list[dict[str, str]] | None) -> str:
+    """Make a follow-up question self-contained for retrieval (no LLM call).
+
+    Short or anaphoric follow-ups ("what about its limits?") are expanded with the previous user
+    turn so sparse and dense retrieval see the topic being discussed. The answer prompt still uses
+    the user's original wording.
+    """
+    if not history:
+        return query
+    words = query.lower().replace("?", " ").split()
+    if len(words) > 12 and not (_FOLLOWUP_MARKERS & set(words)):
+        return query
+    previous = next(
+        (t.get("content", "") for t in reversed(history) if t.get("role") == "user"),
+        "",
+    ).strip()
+    if not previous or previous.lower() == query.lower():
+        return query
+    return f"{previous[:400]} {query}"
 
 
 @dataclass
@@ -220,7 +252,7 @@ class CRAGController:
             tenant_id=principal.tenant_id,
             collection_id=collection_id,
             query=query,
-            active_query=query,
+            active_query=condense_followup_query(query, conversation_history),
             principal=principal,
             index_generation=gen_id,
             collection_version=ver,
@@ -371,7 +403,7 @@ class CRAGController:
                     degradation_reason="insufficient_context",
                     llm_calls=state.llm_calls,
                     rewrite_history=state.rewrite_history,
-                    steps=self.traces.get_trace(trace_id).steps if self.traces.get_trace(trace_id) else [],
+                    steps=_trace_steps(self.traces, trace_id),
                     flags=state.flags,
                 )
                 await self._record_audit(
@@ -552,7 +584,11 @@ class CRAGController:
             flags=state.flags,
         )
 
-        if state.flags.is_cacheable() and self.config.cache.semantic.enabled:
+        if (
+            state.flags.is_cacheable()
+            and ver_res.verified
+            and self.config.cache.semantic.enabled
+        ):
             q_vec = await self.retriever.embedder.embed_query(query)
             await self.cache.put(
                 principal=principal,
@@ -656,6 +692,9 @@ class CRAGController:
             formatted_context=formatted_context,
             conversation_history=conversation_history,
         )
+        verify_cfg = self.config.generation.verify
+        # Strict verification must never leak unverified text: buffer, verify, then emit.
+        live_stream = verify_cfg.mode != "strict" or verify_cfg.on_unsupported == "warn"
         yield "step", {"node": "generate", "status": "started", "duration_ms": 0.0, "detail": {}}
         final_cascade = None
         async for tok, res in self.cascade.stream_with_fallback(
@@ -665,30 +704,46 @@ class CRAGController:
             temperature=temperature,
             max_tokens=max_tokens,
         ):
-            if tok:
+            if tok and live_stream:
                 yield "token", {"text": tok}
             if res is not None:
                 final_cascade = res
 
-        assert final_cascade is not None
+        if final_cascade is None:  # pragma: no cover - cascade always yields a final result
+            final_cascade = CascadeResult(
+                text=build_extractive_fallback(citations),
+                provider_used="extractive_fallback",
+                extractive_fallback=True,
+            )
         state.llm_calls += final_cascade.llm_calls
         state.flags.provider_fallback = final_cascade.provider_fallback
         state.flags.extractive_fallback = final_cascade.extractive_fallback
+        state.flags.truncated = final_cascade.truncated
 
         ver_res = self.verifier.verify(
             final_cascade.text,
             [sc.chunk for sc in state.relevant_chunks],
             citations,
         )
+        if final_cascade.extractive_fallback:
+            ver_res.abstained = False
+            ver_res.final_answer = final_cascade.text
+        if ver_res.abstained:
+            state.flags.degraded = True
+        if not live_stream and ver_res.final_answer:
+            yield "token", {"text": ver_res.final_answer}
+
         total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        trace_obj = self.traces.get_trace(state.trace_id)
         resp = AnswerResponse(
             trace_id=state.trace_id,
             lane=state.lane,
             index_generation=state.index_generation,
             collection_version=state.collection_version,
-            answer=final_cascade.text,
+            answer=ver_res.final_answer,
             citations=citations,
-            degraded=False,
+            degraded=ver_res.abstained,
+            degradation_reason="verification_abstain" if ver_res.abstained else None,
             extractive_fallback=final_cascade.extractive_fallback,
             cache_hit=False,
             provider_used=final_cascade.provider_used,
@@ -700,7 +755,11 @@ class CRAGController:
             steps=trace_obj.steps if trace_obj else [],
             flags=state.flags,
         )
-        if state.flags.is_cacheable() and self.config.cache.semantic.enabled:
+        if (
+            state.flags.is_cacheable()
+            and ver_res.verified
+            and self.config.cache.semantic.enabled
+        ):
             q_vec = await self.retriever.embedder.embed_query(query)
             await self.cache.put(
                 principal=principal,
@@ -719,5 +778,10 @@ class CRAGController:
             lane=state.lane,
             provider_used=final_cascade.provider_used,
             chunk_ids=[c.chunk_id for c in citations],
+            outcome="abstained" if ver_res.abstained else "ok",
+        )
+        self.traces.metrics.inc_counter("anchor_queries_total", {"lane": state.lane})
+        self.traces.metrics.observe_histogram(
+            "anchor_query_latency_ms", total_ms, {"lane": state.lane}
         )
         yield "done", resp.model_dump(mode="json")

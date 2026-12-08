@@ -95,6 +95,7 @@ async def evaluate_engine(
     items: list[EvalItem],
     collection_id: str = "default",
     tenant_id: str = "default",
+    principal_override: Principal | None = None,
 ) -> EvalReport:
     """Evaluate AnchorEngine on a dataset and produce lane-aware quality, cost, and latency metrics."""
     if not items:
@@ -117,7 +118,11 @@ async def evaluate_engine(
     lane_buckets: dict[str, list[dict[str, float]]] = defaultdict(list)
 
     for item in items:
-        principal = Principal(tenant_id=tenant_id, user_id=item.user_id, roles=item.roles)
+        # Untrusted callers (the HTTP API) pin every item to their own identity so eval items can
+        # never impersonate another user or role.
+        principal = principal_override or Principal(
+            tenant_id=tenant_id, user_id=item.user_id, roles=item.roles
+        )
         search_res = await engine.search(
             item.question, principal=principal, collection_id=collection_id, top_k=20
         )

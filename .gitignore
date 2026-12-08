@@ -16,12 +16,15 @@ htmlcov/
 
 # Anchor local state
 .anchor_data/
+.anchor_data*/
 *.db
 *.db-wal
 *.db-shm
 .env
 .env.*
 !.env.example
+*.whl
+*.tar.gz
 
 # Benchmarks & generated artifacts
 results/
