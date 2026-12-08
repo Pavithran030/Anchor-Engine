@@ -60,7 +60,7 @@ class QdrantStore:
             from qdrant_client import AsyncQdrantClient  # type: ignore[import-not-found]
         except ImportError as exc:
             raise AnchorError(
-                "QdrantStore requires optional extra 'anchor-rag[qdrant]' (qdrant-client)."
+                "QdrantStore requires optional extra 'anchor-engine[qdrant]' (qdrant-client)."
             ) from exc
         self._client = AsyncQdrantClient(url=self.url)
 

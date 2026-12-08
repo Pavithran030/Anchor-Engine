@@ -72,7 +72,7 @@ class ChatMessage(BaseModel):
 
 
 class OpenAIChatRequest(BaseModel):
-    model: str = "anchor-rag"
+    model: str = "anchor-engine"
     messages: list[ChatMessage] = Field(min_length=1)
     stream: bool = False
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)

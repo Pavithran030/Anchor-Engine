@@ -1,0 +1,38 @@
+Anchor RAG Engine
+Copyright 2026 Anchor Contributors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+========================================================================
+Third-Party Software & Compliance Notices
+========================================================================
+
+1. Core Default Installation (`pip install anchor-engine`)
+   All default runtime dependencies use permissive OSI-approved licenses
+   (MIT, BSD-2-Clause, BSD-3-Clause, Apache-2.0, PSFL, ISC, MPL-2.0).
+   See THIRD_PARTY_LICENSES.md for the complete dependency license inventory.
+
+2. Optional Copyleft Extras (NOT installed by default)
+   - `anchor-engine[postgres]` depends on `psycopg[binary]`, which is licensed
+     under the GNU Lesser General Public License v3.0 (LGPL-3.0).
+   - `anchor-engine[pdf-agpl]` depends on `pymupdf`, which is dual-licensed
+     under the GNU Affero General Public License v3.0 (AGPL-3.0) or an
+     Artifex commercial license. Review AGPL-3.0 network-service obligations
+     before enabling `[pdf-agpl]` or setting `pdf.engine: pymupdf` in
+     proprietary or SaaS deployments.
+
+3. External LLM & Embedding Providers (Optional)
+   When configured with external API keys (`GEMINI_API_KEY`, `GROQ_API_KEY`,
+   `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`), retrieved context and prompts
+   are transmitted to the respective third-party API provider subject to
+   your agreement and data-policy tags (`allowed_provider_policies`).
