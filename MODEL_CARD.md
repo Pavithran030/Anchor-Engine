@@ -2,7 +2,7 @@
 
 ## Overview
 
-`anchor-engine` is a hybrid Retrieval-Augmented Generation (RAG) orchestration engine combining sparse BM25 (`SQLite FTS5`), dense vector search (`anchor-hash-384` local default or pluggable embedders), Reciprocal Rank Fusion (`k=60`), calibrated reranking, adaptive CRAG routing/grading, and claim-citation verification.
+`anchor-rag` is a hybrid Retrieval-Augmented Generation (RAG) orchestration engine combining sparse BM25 (`SQLite FTS5`), dense vector search (`anchor-hash-384` local default or pluggable embedders), Reciprocal Rank Fusion (`k=60`), calibrated reranking, adaptive CRAG routing/grading, and claim-citation verification.
 
 ## Components & Capabilities
 

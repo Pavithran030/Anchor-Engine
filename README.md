@@ -1,100 +1,187 @@
-# Anchor (`anchor-engine`)
+# Anchor (`anchor-rag`)
 
-**A standalone, drop-in, production-grade hybrid RAG engine with adaptive CRAG control, ACL-in-query security, and built-in privacy/ethics governance.**  
-*(Local-first, zero-Docker Python package ready for direct embedding in any Python application.)*
+**A standalone, drop-in hybrid RAG engine with adaptive CRAG control, ACL-in-query security, and built-in privacy governance.**
+
+Anchor runs with zero infrastructure (SQLite WAL + FTS5 BM25 + an in-memory float32 vector index) and scales out to PostgreSQL/pgvector, Qdrant, and Redis without code changes. It ships as a Python library, a FastAPI server (REST, SSE, OpenAI-compatible chat), a CLI, and an MCP server.
 
 ---
 
-## Install & Use in Your Python Package
-
-Install directly from a built wheel, source tree, or PyPI distribution:
+## Install
 
 ```bash
-# Default permissive Apache-2.0 compatible install
-pip install anchor-engine
-
-# Or install from local release wheel / source repository
-pip install dist/anchor_engine-0.1.0-py3-none-any.whl
-# pip install .
+pip install anchor-rag            # the distribution is anchor-rag; you `import anchor`
 ```
 
-Optional extras:
-- `pip install "anchor-engine[qdrant]"` (Apache-2.0) — Qdrant vector store adapter
-- `pip install "anchor-engine[redis]"` (MIT) — Redis semantic cache backend
-- `pip install "anchor-engine[local-ml]"` (Apache-2.0 / MIT) — local `sentence-transformers` & ONNX embeddings
-- `pip install "anchor-engine[postgres]"` (**LGPL-3.0**) — PostgreSQL + `pgvector` store adapter
-- `pip install "anchor-engine[pdf-agpl]"` (**AGPL-3.0 / Artifex Commercial**) — optional PyMuPDF backend (default uses permissive BSD-3-Clause `pypdf`)
+Optional extras (`pip install "anchor-rag[<extra>]"`):
 
-### Embed Directly in Python (5 Lines)
+| Extra | License | Adds |
+|---|---|---|
+| `postgres` | LGPL-3.0 (psycopg) | `PostgresPgvectorStore` (pgvector HNSW when the extension exists, `real[]` fallback otherwise) |
+| `qdrant` | Apache-2.0 | `QdrantStore` (SQLite records + BM25, Qdrant dense index) |
+| `redis` | MIT | `RedisCacheBackend` for a shared semantic cache across replicas |
+| `local-ml` | Apache-2.0 / MIT | `sentence-transformers` embedders and cross-encoder rerankers |
+| `all` | — | `postgres`, `qdrant`, `redis` |
+| `pdf-agpl` | AGPL-3.0 / commercial | Optional PyMuPDF backend (the default `pypdf` is BSD-3-Clause) |
+
+Python 3.11–3.13 is supported.
+
+---
+
+## Quick start (Python)
 
 ```python
 import asyncio
-from anchor import AnchorEngine, Principal
+from anchor import AnchorEngine, PipelineConfig, Principal
 
 async def main() -> None:
-    async with AnchorEngine() as rag:
+    cfg = PipelineConfig()
+    cfg.ingestion.pii_mode = "redact"
+
+    async with AnchorEngine(config=cfg) as rag:
         await rag.ingest_text(
-            "Anchor enforces tenant and ACL predicates inside SQLite FTS5 and dense vector search.",
+            "Anchor enforces tenant and ACL predicates inside sparse and dense search.",
             display_name="architecture.md",
-            visibility="public",
+            owner_id="alice",
+            visibility="restricted",
+            allowed_roles=["eng"],
         )
-        ans = await rag.answer("How does Anchor enforce ACL isolation?")
-        print(ans.answer)
-        print("Provider:", ans.provider_used, "Verified:", ans.verified, "Citations:", len(ans.citations))
+
+        caller = Principal(tenant_id="default", user_id="bob", roles=["eng"])
+        ans = await rag.answer("How does Anchor enforce ACL isolation?", principal=caller)
+        print(ans.answer, ans.verified, len(ans.citations))
+
+        # GDPR / CCPA right to erasure: every index generation, the semantic cache,
+        # and the data subject's identity in the audit log (pseudonymized).
+        await rag.erase_owner_data("alice")
 
 asyncio.run(main())
 ```
 
-### API Keys (`.env` Auto-Discovery)
+---
 
-Copy `.env.example` to `.env` in your working directory (or pass `AnchorEngine(env_path=...)`). Anchor automatically detects `GEMINI_API_KEY` and/or `GROQ_API_KEY` (or `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OLLAMA_MODEL`) and cascades cleanly in `ANCHOR_PROVIDER_PREFERENCE` order (default: `gemini,groq,openai,anthropic,ollama`). Without external keys, retrieval runs 100% locally with grounded verbatim extractive fallback.
-
-### CLI & Packaged Web Console
+## Run the server
 
 ```bash
-anchor serve --host 127.0.0.1 --port 8000   # Starts API + bundled Admin Console UI at http://127.0.0.1:8000/
-anchor compliance --strict                   # Runs legal, privacy, security, and ethics preflight checks
+anchor init --dir .                         # writes pipeline.yaml and .anchor_data/
 anchor ingest ./docs --collection default
-anchor ask "How does Anchor work?" --collection default
+anchor serve                                # http://127.0.0.1:8000  (console at /, OpenAPI at /docs)
+```
+
+### Authentication (fails closed)
+
+| Mode | How | Identity comes from |
+|---|---|---|
+| API keys | `ANCHOR_API_KEYS="key:tenant:user:role1,role2;key2:..."`, header `X-API-Key` | the key's entry |
+| JWT (HS256) | `ANCHOR_JWT_SECRET` (≥ 32 bytes), header `Authorization: Bearer …` (`sub`, `tenant_id`, `roles`, `exp` required) | token claims |
+| Operator | `ANCHOR_ADMIN_KEY`, header `X-Admin-Key` | grants tenant admin; required for `/v1/admin/*` and `/metrics` |
+| Local development | `anchor serve` on a loopback address with **no** keys configured, or `ANCHOR_ALLOW_ANONYMOUS=1` | `X-Tenant-Id` / `X-User-Id` / `X-Roles` headers (never grants admin) |
+
+Anonymous mode is switched off automatically as soon as any API key or JWT secret exists, and `anchor serve --host 0.0.0.0` refuses to start anonymously.
+
+### Authorization model
+
+* Every `/v1` call is scoped to the caller's tenant; reads are filtered by document ACLs inside the query.
+* Ingested documents are owned by the caller. Only the owner or a tenant admin (an `admin` role credential or the admin key) can overwrite, re-permission, or delete a document.
+* Collection settings, rollbacks, source connectors, job retries, `/v1/metrics`, and AutoTune need tenant admin.
+* Eval runs are stored per tenant, and non-admin eval items always run as the caller (items cannot impersonate another user or role).
+
+### Connectors over the API
+
+Server-side connectors are opt-in through `security.sources` in `pipeline.yaml`:
+
+```yaml
+security:
+  sources:
+    allowed_types: [push, web]            # add filesystem / git / sql_table deliberately
+    filesystem_roots: [/srv/corpus]       # filesystem & git sources must live under these
+    sql_dsns: ["sqlite:////srv/app.db"]   # exact DSNs sql_table sources may use
+    web_allowed_domains: [docs.example.com]
+```
+
+Web fetches are HTTPS-only, never follow redirects, are pinned to a validated public IP (DNS-rebinding safe), honour `robots.txt`, and are size-capped.
+
+---
+
+## Scaling out
+
+```yaml
+store:
+  backend: postgres                       # embedded | memory | postgres | qdrant
+  dsn: postgresql://anchor@db/anchor
+cache:
+  backend: redis                          # auto | memory | embedded | redis
+  redis_url: redis://cache:6379/0
+```
+
+`backend: qdrant` takes `store.url` (`http://qdrant:6333`, or `:memory:` for tests). Every backend passes the same conformance suite (`tests/contract`), including erasure and ACL changes that apply to every index generation.
+
+Performance of the embedded store (3,000 documents, 384-d vectors, this release vs the previous commit):
+
+| Operation | Before | After |
+|---|---|---|
+| Ingest 3,000 documents | 110 s | 2.3 s |
+| Dense search (avg) | 144 ms | 18 ms |
+| BM25 search (avg) | 10.6 ms | 6.1 ms |
+| 100 concurrent dense queries | 14.4 s | 3.0 s |
+
+---
+
+## Automatic `.env` provider discovery
+
+Copy [`.env.example`](.env.example) to `.env` in the working directory. Anchor loads only that file (never parent directories), with `override=False`, and cascades across whichever providers have keys, in `ANCHOR_PROVIDER_PREFERENCE` order (default `gemini,groq,openai,anthropic,ollama`).
+
+* Providers are tagged with a data policy (`local`, `trusted-cloud`, `public-free-tier`). Free API tiers may use prompts for training: tag them with e.g. `GEMINI_DATA_POLICY=public-free-tier` so policy-restricted collections never send data there.
+* With no provider keys, retrieval still works and answers fall back to verbatim, cited excerpts.
+
+---
+
+## CLI
+
+```bash
+anchor compliance --strict                     # legal, privacy, security & ethics preflight
+anchor ingest ./docs --visibility restricted --roles eng --owner alice
+anchor attach sqlite:///./app.db --table articles --text-cols title,body --acl-col org_id
+anchor search "hybrid RRF" --user bob --roles eng
+anchor ask "How does Anchor handle ACL filtering?"
+anchor eval --set golden.jsonl --fail-under recall@20=0.85
+anchor autotune --set golden.jsonl --corpus ./docs --out tuned.yaml
+anchor rollback --collection default
+anchor purge-generations --collection default --keep 1
+anchor erase alice --tenant default            # right to erasure
+anchor mcp --tenant default --user agent --roles eng            # stdio MCP server
+anchor mcp --transport streamable-http --port 8001              # requires API keys / JWT
 ```
 
 ---
 
-## Architecture Highlights
+## Security notes
 
-Anchor follows a Hexagonal (Ports & Adapters) architecture separating pure domain contracts from storage, retrieval, control-loop, generation, and delivery surfaces:
+* No `pickle` anywhere; SQL is parameterized; metadata filter keys are allow-listed.
+* Uploads are size-checked before parsing; Office files are screened for zip bombs.
+* Strict claim verification buffers streamed answers and abstains instead of streaming unsupported claims. Markdown images and secret-bearing URLs are stripped from model output (streaming included).
+* Per-credential token-bucket rate limiting on `/v1/*` (`security.rate_limit`).
+* Security headers (CSP, frame denial, COOP/CORP, HSTS on HTTPS) are applied without buffering SSE streams.
 
-- **Storage Plane (`anchor/store/`):**
-  - `EmbeddedStore` (default zero-infra local tier): SQLite WAL + **FTS5 persistent BM25** + packed IEEE-754 float32 NumPy dense index (**zero `pickle` deserialization**).
-  - Immutable **index generations** (`index_generations`) with atomic `active_generation_id` swap and one-command `rollback`.
-  - Per-collection **version fingerprints** (`chunk_count` + SHA-256 of active chunk IDs & ACLs) for scoped cache invalidation.
-  - Optional scalable adapters (`PostgresPgvectorStore`, `QdrantStore`) conforming to the same `Store` protocol.
-- **Security, Privacy & Compliance (`anchor/security/`):**
-  - Mandatory `tenant_id` partitioning across documents, chunks, caches, and audit logs.
-  - **ACL-in-query** filtering pushed directly into SQLite FTS5 / dense / Postgres / Qdrant queries.
-  - Built-in **PII detection & redaction** (`email`, `ssn`, `phone`, `api_key`, Luhn-valid `credit_card`), prompt-injection sanitization/quarantine, SSRF protection, constant-time admin key verification, HS256 JWT / API key auth, and SQLite audit logs.
-  - **GDPR / CCPA Right to Erasure**: `await engine.erase_owner_data(owner_id)` deletes owner documents & chunks, invalidates affected semantic caches, and logs an erasure audit event.
-  - **Compliance Preflight**: `evaluate_compliance()` / `anchor compliance` audits licensing, PII gates, ACLs, provider data-egress policies, verification mode, and network exposure.
-- **Ingestion Plane (`anchor/ingest/`):**
-  - Permissive `pypdf` (BSD-3-Clause) default **3-tier PDF cascade** (`native` -> `layout` -> `ocr` hook), plus DOCX (`defusedxml`), PPTX, XLSX, Markdown (header-aware + intact tables), HTML, CSV, JSON/JSONL, and Python AST parsing.
-  - Connectors: `LocalFilesystemConnector`, `GitRepoConnector`, `SQLTableConnector` (`anchor attach`), `robots.txt`-respecting `WebCrawlerConnector`, and `PushApiConnector`.
-- **Retrieval & CRAG Control (`anchor/retrieve/`, `anchor/control/`):**
-  - **Adaptive Query Router**: `no_retrieval`, `simple`, `complex`, and opt-in `agentic` lanes with exact-identifier detection.
-  - Parallel sparse + dense retrieval fused via **Reciprocal Rank Fusion (`k=60`)** and calibrated cross-encoder reranking.
-  - Explicit **CRAG State Machine** with confidence gate (`τ`), batched JSON grading, bounded query rewriting, honest `insufficient_context` degradation, and strict claim-citation verification.
-- **Integration Surfaces:**
-  - Top-level Python SDK (`from anchor import AnchorEngine, AnchorClient, AsyncAnchorClient, PipelineConfig, ...`) with PEP 561 `py.typed`.
-  - FastAPI REST + OpenAPI + SSE (`/v1/answer/stream`) + OpenAI-compatible (`/v1/chat/completions`) + packaged Admin Console UI.
-  - FastMCP (`MCPServer`) over `stdio` and `streamable-http` (`anchor/mcp/server.py`).
-  - Typer CLI (`anchor`) & zero-dependency JS/TS SDK (`sdk/js/`).
+See [`SECURITY.md`](SECURITY.md) for the threat model and how to report vulnerabilities.
 
 ---
 
-## Legal, Privacy, Ethics & Release Docs
+## Development
 
-- **License & Attributions:** [`LICENSE`](LICENSE) (Apache-2.0) | [`NOTICE`](NOTICE) | [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)
-- **Privacy & Data Governance:** [`PRIVACY.md`](PRIVACY.md) (Zero phone-home telemetry, `.env` credential hygiene, GDPR erasure)
-- **Responsible AI & Ethics:** [`ETHICS.md`](ETHICS.md) | [`MODEL_CARD.md`](MODEL_CARD.md)
-- **Security Policy:** [`SECURITY.md`](SECURITY.md)
-- **Community & Releases:** [`CONTRIBUTING.md`](CONTRIBUTING.md) | [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | [`CHANGELOG.md`](CHANGELOG.md)
-- **Guides & Examples:** [`docs/quickstart.md`](docs/quickstart.md) | [`examples/pipeline.yaml`](examples/pipeline.yaml) | [`examples/fastapi_attach_app.py`](examples/fastapi_attach_app.py) | [`examples/node_attach.mjs`](examples/node_attach.mjs)
+```bash
+uv sync
+uv run ruff check anchor tests
+uv run mypy
+uv run pytest
+uv build
+```
+
+Optional backend suites: `uv run --with qdrant-client pytest tests/contract` (Qdrant local mode) and `ANCHOR_TEST_POSTGRES_DSN=postgresql://… uv run --with "psycopg[binary,pool]" pytest tests/contract`.
+
+---
+
+## Legal, privacy & ethics
+
+* License: [`LICENSE`](LICENSE) (Apache-2.0) · [`NOTICE`](NOTICE) · [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)
+* Privacy: [`PRIVACY.md`](PRIVACY.md) · Responsible AI: [`ETHICS.md`](ETHICS.md), [`MODEL_CARD.md`](MODEL_CARD.md)
+* Community: [`SECURITY.md`](SECURITY.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) · [`CHANGELOG.md`](CHANGELOG.md)

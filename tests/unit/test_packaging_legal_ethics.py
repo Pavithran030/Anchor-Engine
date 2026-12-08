@@ -36,6 +36,7 @@ def test_public_package_exports_and_py_typed() -> None:
 
     pkg_dir = Path(anchor.__file__).resolve().parent
     assert (pkg_dir / "py.typed").exists()
+    assert (pkg_dir / "_console" / "index.html").exists()
 
 
 @pytest.mark.unit
@@ -69,7 +70,7 @@ async def test_engine_context_manager_ingest_text_and_gdpr_erasure(
 
         # GDPR / CCPA owner erasure removes owner's data and logs erasure audit event
         deleted = await rag.erase_owner_data("alice", tenant_id="default")
-        assert deleted >= res.chunks_written
+        assert deleted == 1  # documents erased (across every index generation)
 
         after = await rag.search("Project Helios", principal=caller)
         assert after.results == []
@@ -80,7 +81,10 @@ async def test_engine_context_manager_ingest_text_and_gdpr_erasure(
             if e.action == "erase_owner_data"
         ]
         assert len(audit_events) == 1
-        assert audit_events[0].user_id == "alice"
+        assert audit_events[0].outcome == "deleted_documents=1"
+        # The data subject's identity is pseudonymized everywhere in the audit log
+        all_events = await rag.audit_logger.query_events(tenant_id="default", limit=500)
+        assert all(e.user_id != "alice" for e in all_events)
 
 
 @pytest.mark.security
@@ -113,9 +117,30 @@ def test_compliance_evaluator_detects_legal_privacy_and_network_risks() -> None:
 
 
 @pytest.mark.unit
-def test_cli_compliance_command_passes_with_example_pipeline() -> None:
+def test_cli_compliance_command_passes_with_strict_pipeline_yaml(tmp_path: Path) -> None:
+    strict_yaml = tmp_path / "pipeline.yaml"
+    strict_yaml.write_text(
+        """
+version: 1
+collection: strict-check
+ingestion:
+  pdf:
+    engine: pypdf
+  pii_mode: redact
+  injection_mode: sanitize
+generation:
+  verify:
+    mode: strict
+    on_unsupported: abstain
+security:
+  acl: required
+  shield_sources: true
+  allowed_provider_policies: [local, trusted-cloud]
+""",
+        encoding="utf-8",
+    )
     runner = CliRunner()
-    res = runner.invoke(cli_app, ["compliance", "--config", "examples/pipeline.yaml", "--strict"])
+    res = runner.invoke(cli_app, ["compliance", "--config", str(strict_yaml), "--strict"])
     assert res.exit_code == 0, res.output
     assert "fail=0" in res.output
 
@@ -142,7 +167,7 @@ async def test_web_crawler_respects_robots_and_identifies_user_agent() -> None:
     transport = httpx.MockTransport(handler)
     crawler = WebCrawlerConnector()
 
-    # Allowed page succeeds and sends honest anchor-engine User-Agent
+    # Allowed page succeeds and sends honest anchor-rag User-Agent
     docs = await crawler.fetch_documents(
         {
             "urls": ["https://example.org/public/guide.html"],
@@ -155,7 +180,7 @@ async def test_web_crawler_respects_robots_and_identifies_user_agent() -> None:
     assert len(docs) == 1
     assert docs[0].metadata["robots_checked"] is True
     assert any(url.endswith("/robots.txt") for url, _ in seen_headers)
-    assert all(ua.startswith("anchor-engine/") for _, ua in seen_headers)
+    assert all(ua.startswith("anchor-rag/") for _, ua in seen_headers)
 
     # Disallowed path raises IngestionError by default
     with pytest.raises(IngestionError, match="robots.txt"):

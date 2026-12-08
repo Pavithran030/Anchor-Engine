@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "anchor-engine"
+name = "anchor-rag"
 dynamic = ["version"]
 description = "Anchor: A standalone, drop-in, production-grade hybrid RAG engine with adaptive CRAG control, ACL-in-query security, and AutoTune."
 readme = "README.md"
@@ -43,7 +43,6 @@ dependencies = [
   "pydantic>=2.10.0",
   "pyyaml>=6.0.2",
   "numpy>=2.0.0",
-  "scipy>=1.14.0",
   "httpx>=0.28.0",
   "pypdf>=5.0.0",
   "openpyxl>=3.1.5",
@@ -61,19 +60,25 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-postgres = ["psycopg[binary]>=3.2.0"]
+postgres = ["psycopg[binary,pool]>=3.2.0"]
 qdrant = ["qdrant-client>=1.12.0"]
 redis = ["redis>=5.2.0"]
 local-ml = ["sentence-transformers>=3.3.0", "onnxruntime>=1.20.0"]
 # Optional AGPL-3.0 / commercial PDF backend for scanned page rendering
 pdf-agpl = ["pymupdf>=1.25.0"]
-dev = [
-  "pytest>=8.3.0",
-  "pytest-asyncio>=0.25.0",
-  "pytest-cov>=6.0.0",
-  "hypothesis>=6.120.0",
-  "ruff>=0.9.0",
+# Every permissively licensed optional backend (excludes the AGPL pdf-agpl extra)
+all = [
+  "psycopg[binary,pool]>=3.2.0",
+  "qdrant-client>=1.12.0",
+  "redis>=5.2.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Pavithran030/Anchor-Engine"
+Source = "https://github.com/Pavithran030/Anchor-Engine"
+Issues = "https://github.com/Pavithran030/Anchor-Engine/issues"
+Changelog = "https://github.com/Pavithran030/Anchor-Engine/blob/main/CHANGELOG.md"
+Security = "https://github.com/Pavithran030/Anchor-Engine/blob/main/SECURITY.md"
 
 [project.scripts]
 anchor = "anchor.cli.main:app"
@@ -88,7 +93,6 @@ path = "anchor/__init__.py"
 packages = ["anchor"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"console" = "anchor/_console"
 "LICENSE" = "anchor/LICENSE"
 "NOTICE" = "anchor/NOTICE"
 "THIRD_PARTY_LICENSES.md" = "anchor/THIRD_PARTY_LICENSES.md"
@@ -96,10 +100,6 @@ packages = ["anchor"]
 [tool.hatch.build.targets.sdist]
 include = [
   "/anchor",
-  "/console",
-  "/docs",
-  "/examples",
-  "/benchmarks",
   "/tests",
   "/pyproject.toml",
   "/README.md",
@@ -116,13 +116,12 @@ include = [
   "/.env.example",
 ]
 exclude = [
-  ".env",
-  ".env.*",
+  "/.env",
+  "/.env.local",
   ".anchor_data*",
   ".pytest_cache",
   ".ruff_cache",
   ".hypothesis",
-  ".impeccable",
   "dist",
   "build",
   "*.db",
@@ -132,6 +131,9 @@ exclude = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+filterwarnings = [
+  "ignore:Payload indexes have no effect in the local Qdrant:UserWarning",
+]
 python_files = ["test_*.py"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
@@ -151,8 +153,34 @@ target-version = "py311"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "FAST"]
-ignore = ["E501"]
+select = ["E", "F", "I", "UP", "B", "SIM", "FAST", "S", "ASYNC"]
+ignore = [
+  "E501",
+  "S101",  # assert is used for internal invariants
+  "S608",  # SQL is built only from validated identifiers + bound parameters
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "ASYNC"]
+
+[tool.mypy]
+python_version = "3.11"
+packages = ["anchor"]
+strict = true
+warn_unused_ignores = false
+ignore_missing_imports = true
+disallow_any_generics = false
+disallow_untyped_decorators = false
+warn_return_any = false
+
+[tool.coverage.run]
+source = ["anchor"]
+branch = true
+
+[tool.coverage.report]
+skip_covered = true
+show_missing = true
+exclude_lines = ["pragma: no cover", "if TYPE_CHECKING:", "raise NotImplementedError"]
 
 [tool.uv]
 default-groups = ["dev"]
@@ -164,4 +192,6 @@ dev = [
   "pytest-cov>=6.0.0",
   "hypothesis>=6.120.0",
   "ruff>=0.9.0",
+  "mypy>=1.13.0",
+  "types-PyYAML>=6.0",
 ]

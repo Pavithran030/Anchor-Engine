@@ -1,6 +1,6 @@
-# Contributing to Anchor
+# Contributing to Anchor (`anchor-rag`)
 
-Thank you for contributing to `anchor-engine`!
+Thank you for contributing to `anchor-rag`!
 
 ## License & Developer Certificate of Origin
 
@@ -18,11 +18,11 @@ By submitting a pull request or patch, you certify that you have the legal right
 
 ```bash
 git clone <repo-url>
-cd RAG
+cd Anchor-Engine
 uv sync --python 3.11
-uv run ruff check anchor/ tests/ benchmarks/ examples/
+uv run ruff check anchor/ tests/
+uv run mypy
 uv run pytest
-node --test sdk/js/test.mjs
 ```
 
-Please keep test coverage passing with zero warnings (`ruff check`) and include targeted tests for every new feature or bug fix.
+Please keep test coverage passing with zero lint warnings (`ruff check`) and include targeted tests for every new feature or bug fix.

@@ -9,8 +9,10 @@ from typing import Any
 
 import jwt
 
-from anchor.core.errors import AuthenticationError
+from anchor.core.errors import AuthenticationError, ConfigError
 from anchor.core.models import Principal
+
+_MIN_JWT_SECRET_BYTES = 32
 
 
 def verify_admin_key(provided: str | None, expected: str | None) -> bool:
@@ -29,7 +31,7 @@ class AuthManager:
         api_keys_raw: str | None = None,
         jwt_secret: str | None = None,
         admin_key: str | None = None,
-        allow_anonymous: bool = False,
+        allow_anonymous: bool | None = None,
     ) -> None:
         self._api_keys: list[tuple[str, Principal]] = []
         raw = api_keys_raw if api_keys_raw is not None else os.environ.get("ANCHOR_API_KEYS", "")
@@ -37,10 +39,18 @@ class AuthManager:
         self._jwt_secret = (
             jwt_secret if jwt_secret is not None else os.environ.get("ANCHOR_JWT_SECRET", "")
         )
+        if self._jwt_secret and len(self._jwt_secret.encode("utf-8")) < _MIN_JWT_SECRET_BYTES:
+            raise ConfigError(
+                f"ANCHOR_JWT_SECRET must be at least {_MIN_JWT_SECRET_BYTES} bytes for HS256"
+            )
         self._admin_key = (
             admin_key if admin_key is not None else os.environ.get("ANCHOR_ADMIN_KEY", "")
         )
-        self.allow_anonymous = allow_anonymous
+        if allow_anonymous is None:
+            allow_anonymous = os.environ.get("ANCHOR_ALLOW_ANONYMOUS", "").strip() == "1"
+        # Anonymous (header-trusted) access is a local-development convenience only: it is
+        # never honoured once any API key or JWT secret is configured.
+        self.allow_anonymous = bool(allow_anonymous) and not self.has_configured_keys()
 
     def _load_api_keys(self, raw: str) -> None:
         for entry in raw.split(";"):
@@ -102,9 +112,14 @@ class AuthManager:
         if not self._jwt_secret:
             raise AuthenticationError("Bearer JWT authentication is not configured")
         try:
-            claims = jwt.decode(token, self._jwt_secret, algorithms=["HS256"])
+            claims = jwt.decode(
+                token,
+                self._jwt_secret,
+                algorithms=["HS256"],
+                options={"require": ["exp", "sub"]},
+            )
         except jwt.PyJWTError as exc:
-            raise AuthenticationError(f"Invalid bearer token: {exc}") from exc
+            raise AuthenticationError("Invalid or expired bearer token") from exc
 
         tenant_id = str(claims.get("tenant_id") or "").strip()
         user_id = str(claims.get("sub") or "").strip()
@@ -140,15 +155,18 @@ class AuthManager:
             token = authorization[7:].strip()
             return self.authenticate_bearer(token)
 
-        if self.has_configured_keys() and not self.allow_anonymous:
+        if authorization:
+            raise AuthenticationError("Unsupported Authorization scheme (expected Bearer)")
+        if not self.allow_anonymous:
             raise AuthenticationError("Missing authentication credentials")
 
-        # Local single-node / unauthenticated dev mode
+        # Local single-node development mode only (no keys configured, explicitly enabled).
+        # Identity headers are trusted here, but they can never grant admin privileges.
         roles = [r.strip() for r in (roles_header or "").split(",") if r.strip()]
         return Principal(
-            tenant_id=(tenant_header or "default").strip() or "default",
-            user_id=(user_header or "local-user").strip() or "local-user",
-            roles=roles,
-            is_admin="admin" in roles,
+            tenant_id=(tenant_header or "default").strip()[:128] or "default",
+            user_id=(user_header or "local-user").strip()[:128] or "local-user",
+            roles=[r[:64] for r in roles[:32]],
+            is_admin=False,
             auth_method="local_dev",
         )

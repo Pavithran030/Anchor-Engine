@@ -1,6 +1,6 @@
 # Responsible AI & Ethics Guidelines
 
-`anchor-engine` is designed to support transparent, privacy-preserving, grounded retrieval-augmented systems. Deployers using this package in downstream software are expected to follow these ethical safeguards.
+`anchor-rag` is designed to support transparent, privacy-preserving, grounded retrieval-augmented systems. Deployers using this package in downstream software are expected to follow these ethical safeguards.
 
 ## 1. Epistemic Honesty & Anti-Hallucination
 
@@ -17,7 +17,7 @@
 ## 3. Ethical Web Crawling (`WebCrawlerConnector`)
 
 - `WebCrawlerConnector` enforces **`respect_robots: bool = True` by default**, validating both target URLs and `/robots.txt` through SSRF protection (`anchor/security/ssrf.py`) before fetching.
-- Requests identify themselves honestly via `User-Agent: anchor-engine/<version>` rather than impersonating browsers, and respect `Crawl-delay` directives (up to a bounded ceiling).
+- Requests identify themselves honestly via `User-Agent: anchor-rag/<version>` rather than impersonating browsers, and respect `Crawl-delay` directives (up to a bounded ceiling).
 - Do not bypass `respect_robots`, paywalls, authentication gates, or anti-bot protections with this connector.
 
 ## 4. Untrusted Content & Prompt-Injection Defense
@@ -27,7 +27,7 @@
 
 ## 5. High-Risk Domains & Human Oversight
 
-- Do **not** deploy `anchor-engine` autonomously without human review for medical diagnosis, legal counsel, financial advice, employment/credit decisions, or safety-critical control systems.
+- Do **not** deploy `anchor-rag` autonomously without human review for medical diagnosis, legal counsel, financial advice, employment/credit decisions, or safety-critical control systems.
 - Always surface `AnswerResponse.citations`, `verified`, `degraded`, and `extractive_fallback` metadata to end users so they can verify primary sources.
 
 ## 6. Automated Pre-Flight Compliance Check

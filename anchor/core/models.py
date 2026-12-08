@@ -20,6 +20,11 @@ JobStatus = Literal["pending", "running", "completed", "failed", "dead_letter"]
 GenerationStatus = Literal["building", "active", "retired", "failed"]
 
 
+def default_data_policies() -> list[DataPolicy]:
+    """Default provider data policies: local models and contractually trusted cloud APIs."""
+    return ["local", "trusted-cloud"]
+
+
 def utc_now() -> datetime:
     """Return current UTC timestamp."""
     return datetime.now(UTC)
@@ -138,7 +143,7 @@ class CollectionInfo(BaseModel):
     calibrated_confidence_threshold: float | None = None
     grader_failure_policy: GraderFailurePolicy | None = None
     allowed_provider_policies: list[DataPolicy] = Field(
-        default_factory=lambda: ["local", "trusted-cloud"]
+        default_factory=default_data_policies
     )
     config_json: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=utc_now)
