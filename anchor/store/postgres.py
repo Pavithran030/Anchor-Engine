@@ -51,7 +51,7 @@ class PostgresPgvectorStore:
             import psycopg  # type: ignore[import-not-found]
         except ImportError as exc:
             raise AnchorError(
-                "PostgresPgvectorStore requires optional extra 'anchor-rag[postgres]' (psycopg)."
+                "PostgresPgvectorStore requires optional extra 'anchor-engine[postgres]' (psycopg)."
             ) from exc
         self._conn = await psycopg.AsyncConnection.connect(self.dsn)
         async with self._conn.cursor() as cur:

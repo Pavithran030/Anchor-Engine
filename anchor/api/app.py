@@ -16,7 +16,13 @@ from anchor.sdk.engine import AnchorEngine
 from anchor.security.auth import AuthManager
 from anchor.security.headers import SecurityHeadersMiddleware
 
-_CONSOLE_DIR = Path(__file__).resolve().parent.parent.parent / "console"
+_PACKAGED_CONSOLE_DIR = Path(__file__).resolve().parent.parent / "_console"
+_REPO_CONSOLE_DIR = Path(__file__).resolve().parent.parent.parent / "console"
+_CONSOLE_DIR = (
+    _PACKAGED_CONSOLE_DIR
+    if (_PACKAGED_CONSOLE_DIR / "index.html").exists()
+    else _REPO_CONSOLE_DIR
+)
 
 
 def create_app(

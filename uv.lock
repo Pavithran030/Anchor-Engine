@@ -11,8 +11,7 @@ resolution-markers = [
 ]
 
 [[package]]
-name = "anchor-rag"
-version = "0.1.0"
+name = "anchor-engine"
 source = { editable = "." }
 dependencies = [
     { name = "asyncer" },
@@ -28,7 +27,7 @@ dependencies = [
     { name = "opentelemetry-sdk" },
     { name = "pydantic" },
     { name = "pyjwt" },
-    { name = "pymupdf" },
+    { name = "pypdf" },
     { name = "python-dotenv" },
     { name = "python-multipart" },
     { name = "python-pptx" },
@@ -50,6 +49,9 @@ dev = [
 local-ml = [
     { name = "onnxruntime" },
     { name = "sentence-transformers" },
+]
+pdf-agpl = [
+    { name = "pymupdf" },
 ]
 postgres = [
     { name = "psycopg", extra = ["binary"] },
@@ -87,7 +89,8 @@ requires-dist = [
     { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.2.0" },
     { name = "pydantic", specifier = ">=2.10.0" },
     { name = "pyjwt", specifier = ">=2.9.0" },
-    { name = "pymupdf", specifier = ">=1.25.0" },
+    { name = "pymupdf", marker = "extra == 'pdf-agpl'", specifier = ">=1.25.0" },
+    { name = "pypdf", specifier = ">=5.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.25.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=6.0.0" },
@@ -103,7 +106,7 @@ requires-dist = [
     { name = "typer", specifier = ">=0.15.0" },
     { name = "uvicorn", specifier = ">=0.34.0" },
 ]
-provides-extras = ["postgres", "qdrant", "redis", "local-ml", "dev"]
+provides-extras = ["dev", "local-ml", "pdf-agpl", "postgres", "qdrant", "redis"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -2332,6 +2335,15 @@ dependencies = [
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/75/35/d010c604b27537edf92d6e3cb1cbbf3eede470c735c3b18e58d09567ac42/pymupdf4llm-2.2-py3-none-any.whl", hash = "sha256:0e453094d318c5b21cd86ff328383b217d432b8b5c22869adbea823ea2303c27", size = 1026, upload-time = "2026-11-25T23:19:59.104Z" },
+]
+
+[[package]]
+name = "pypdf"
+version = "7.3.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/1c/70/6318f3d9d1319228403230a14fc7ffca5b111f33cd1d3257bbc35154b1c2/pypdf-7.3.0.tar.gz", hash = "sha256:770c1297fdaf07e9a9070f835a7342cc3baf0addca7507c2dbc7bb06fa4efd3d", size = 7287270, upload-time = "2026-12-06T14:43:20.234Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b6/62/0194fc291a32e91697edb7634ea359dbd2bddc4dbc791e5d0259400f2518/pypdf-7.3.0-py3-none-any.whl", hash = "sha256:bbd889459bc177355eac656becfcfc17ea80f8e6f89d988326c9da360c1cd6eb", size = 436212, upload-time = "2026-12-06T14:43:18.492Z" },
 ]
 
 [[package]]

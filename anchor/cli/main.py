@@ -21,6 +21,8 @@ from anchor.eval.autotune import run_autotune
 from anchor.eval.runner import check_ci_thresholds, evaluate_engine, load_eval_dataset
 from anchor.mcp.server import create_mcp_server
 from anchor.sdk.engine import AnchorEngine
+from anchor.security.auth import AuthManager
+from anchor.security.compliance import evaluate_compliance, format_compliance_report
 
 app = typer.Typer(
     name="anchor",
@@ -328,6 +330,40 @@ def rollback(
             await engine.close()
 
     asyncio.run(_run())
+
+
+@app.command()
+def compliance(
+    config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
+    host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
+    allow_anonymous: Annotated[bool, typer.Option("--allow-anonymous/--require-auth")] = True,
+    strict: Annotated[bool, typer.Option("--strict", help="Treat warnings as failures")] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit structured JSON report")] = False,
+) -> None:
+    """Run legal, privacy, security, and responsible-AI preflight checks."""
+    cfg = _load_cfg(config)
+    auth = AuthManager(allow_anonymous=allow_anonymous)
+    report = evaluate_compliance(
+        cfg,
+        host=host,
+        allow_anonymous=allow_anonymous,
+        auth_manager=auth,
+    )
+    if as_json:
+        typer.echo(json.dumps(format_compliance_report(report), indent=2))
+    else:
+        for finding in report.findings:
+            badge = finding.severity.upper()
+            typer.echo(f"[{badge}] {finding.category}.{finding.code}: {finding.message}")
+            if finding.remediation:
+                typer.echo(f"       -> Remediation: {finding.remediation}")
+        counts = report.summary()
+        typer.echo(
+            f"\nCompliance summary: pass={counts['pass']} warn={counts['warn']} fail={counts['fail']}"
+        )
+    ok = report.strict_passed if strict else report.passed
+    if not ok:
+        raise typer.Exit(code=1)
 
 
 @app.command()

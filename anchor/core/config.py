@@ -53,6 +53,7 @@ def interpolate_env_vars(value: Any) -> Any:
 
 
 class PDFConfig(BaseModel):
+    engine: Literal["pypdf", "pymupdf", "auto"] = "pypdf"
     cascade: list[Literal["native", "low_level", "ocr"]] = Field(
         default_factory=lambda: ["native", "low_level", "ocr"]
     )

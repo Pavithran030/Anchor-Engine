@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import importlib.metadata
 import re
 import sqlite3
 import subprocess
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+from urllib.robotparser import RobotFileParser
 
 import httpx
 
@@ -157,7 +160,7 @@ class SQLTableConnector:
                 import psycopg  # type: ignore[import-not-found]
             except ImportError as exc:
                 raise IngestionError(
-                    "PostgreSQL attach requires optional extra 'anchor-rag[postgres]'."
+                    "PostgreSQL attach requires optional extra 'anchor-engine[postgres]'."
                 ) from exc
             pg_sql = f"SELECT {', '.join(select_cols)} FROM {table} LIMIT %s"
             async with await psycopg.AsyncConnection.connect(dsn) as conn, conn.cursor() as cur:
@@ -194,24 +197,71 @@ class SQLTableConnector:
         return docs
 
 
+def _package_version() -> str:
+    try:
+        return importlib.metadata.version("anchor-engine")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.1.0"
+
+
 class WebCrawlerConnector:
-    """SSRF-safe web page fetcher converting fetched HTML into DocumentInput."""
+    """SSRF-safe and robots.txt-respecting web page fetcher."""
 
     @property
     def source_type(self) -> str:
         return "web"
+
+    async def _load_robots(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        origin: str,
+        allowed_domains: list[str] | None,
+        allow_http: bool,
+        resolve_dns: bool,
+    ) -> RobotFileParser:
+        robots_url = validate_outbound_url(
+            f"{origin}/robots.txt",
+            allowed_domains=allowed_domains,
+            allow_http=allow_http,
+            resolve_dns=resolve_dns,
+        )
+        parser = RobotFileParser()
+        try:
+            resp = await client.get(robots_url)
+            if resp.status_code == 200:
+                parser.parse(resp.text.splitlines())
+            elif resp.status_code in {401, 403}:
+                parser.disallow_all = True
+            else:
+                parser.allow_all = True
+        except httpx.HTTPError:
+            parser.allow_all = True
+        return parser
 
     async def fetch_documents(self, config: dict[str, Any]) -> list[DocumentInput]:
         urls = [str(u) for u in config.get("urls", [])]
         allowed_domains = config.get("allowed_domains")
         allow_http = bool(config.get("allow_http", False))
         resolve_dns = bool(config.get("resolve_dns", True))
+        respect_robots = bool(config.get("respect_robots", True))
+        on_disallow = str(config.get("on_robots_disallow", "error"))
+        user_agent = str(config.get("user_agent") or f"anchor-engine/{_package_version()}")
+        max_crawl_delay_s = float(config.get("max_crawl_delay_s", 2.0))
+        transport: httpx.AsyncBaseTransport | None = config.get("transport")
         tenant_id = str(config.get("tenant_id", "default"))
         collection_id = str(config.get("collection_id", "default"))
         acl = ACL.model_validate(config.get("acl") or {"visibility": "public"})
 
         docs: list[DocumentInput] = []
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+        robots_cache: dict[str, RobotFileParser] = {}
+        headers = {"User-Agent": user_agent}
+        async with httpx.AsyncClient(
+            timeout=15.0,
+            follow_redirects=False,
+            headers=headers,
+            transport=transport,
+        ) as client:
             for url in urls:
                 safe_url = validate_outbound_url(
                     url,
@@ -219,6 +269,27 @@ class WebCrawlerConnector:
                     allow_http=allow_http,
                     resolve_dns=resolve_dns,
                 )
+                parsed = urlparse(safe_url)
+                if respect_robots:
+                    origin = f"{parsed.scheme}://{parsed.netloc}"
+                    rp = robots_cache.get(origin)
+                    if rp is None:
+                        rp = await self._load_robots(
+                            client,
+                            origin=origin,
+                            allowed_domains=allowed_domains,
+                            allow_http=allow_http,
+                            resolve_dns=resolve_dns,
+                        )
+                        robots_cache[origin] = rp
+                    if not rp.can_fetch(user_agent, safe_url):
+                        if on_disallow == "skip":
+                            continue
+                        raise IngestionError(f"Blocked by robots.txt policy for {safe_url}")
+                    delay = rp.crawl_delay(user_agent)
+                    if delay is not None and float(delay) > 0:
+                        await asyncio.sleep(min(float(delay), max_crawl_delay_s))
+
                 resp = await client.get(safe_url)
                 resp.raise_for_status()
                 ctype = resp.headers.get("content-type", "text/html").split(";")[0].strip()
@@ -227,11 +298,15 @@ class WebCrawlerConnector:
                         tenant_id=tenant_id,
                         collection_id=collection_id,
                         source_uri=safe_url,
-                        display_name=urlparse(safe_url).path.strip("/") or urlparse(safe_url).netloc,
+                        display_name=parsed.path.strip("/") or parsed.netloc,
                         public_url=safe_url,
                         content=resp.text,
                         mime_type=ctype,
-                        metadata={"source_type": "web", "status_code": resp.status_code},
+                        metadata={
+                            "source_type": "web",
+                            "status_code": resp.status_code,
+                            "robots_checked": respect_robots,
+                        },
                         acl=acl,
                     )
                 )

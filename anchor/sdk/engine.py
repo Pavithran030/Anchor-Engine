@@ -11,11 +11,15 @@ from anchor.control.state_machine import CRAGController
 from anchor.core.config import PipelineConfig, load_anchor_env, load_pipeline_config
 from anchor.core.interfaces import AuditLogger, CacheBackend, Embedder, LLMProvider, Reranker, Store
 from anchor.core.models import (
+    ACL,
     AnswerResponse,
+    AuditEvent,
     CollectionInfo,
     DocumentInput,
     Principal,
     SearchResponse,
+    Visibility,
+    new_id,
 )
 from anchor.core.telemetry import MetricsRegistry, TraceRecorder
 from anchor.generate.cascade import ProviderCascade
@@ -30,6 +34,7 @@ from anchor.retrieve.rerankers import build_reranker
 from anchor.retrieve.router import AdaptiveQueryRouter
 from anchor.security.audit import InMemoryAuditLogger, SQLiteAuditLogger
 from anchor.security.auth import AuthManager
+from anchor.security.compliance import ComplianceReport, evaluate_compliance
 from anchor.store.embedded import EmbeddedStore
 from anchor.store.memory import InMemoryStore
 
@@ -149,6 +154,13 @@ class AnchorEngine:
     def is_ready(self) -> bool:
         return self._initialized and self._warmed_up
 
+    async def __aenter__(self) -> AnchorEngine:
+        await self.initialize(warmup=True)
+        return self
+
+    async def __aexit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
+        await self.close()
+
     async def initialize(self, *, warmup: bool = True) -> None:
         """Initialize backing SQLite/store handles and optionally warm embedding/reranker models."""
         if not self._initialized:
@@ -181,7 +193,42 @@ class AnchorEngine:
     async def ingest(self, document: DocumentInput) -> IngestResult:
         if not self._initialized:
             await self.initialize()
-        return await self.ingestion.ingest_document(document)
+        res = await self.ingestion.ingest_document(document)
+        if res.chunks_written > 0:
+            await self.cache.invalidate_collection(document.tenant_id, document.collection_id)
+        return res
+
+    async def ingest_text(
+        self,
+        text: str,
+        *,
+        display_name: str = "document.txt",
+        collection_id: str | None = None,
+        tenant_id: str = "default",
+        source_uri: str | None = None,
+        visibility: Visibility = "restricted",
+        owner_id: str | None = None,
+        allowed_users: list[str] | None = None,
+        allowed_roles: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> IngestResult:
+        """Convenience wrapper for ingesting plain text or Markdown into a collection."""
+        doc = DocumentInput(
+            tenant_id=tenant_id,
+            collection_id=collection_id or self.config.collection,
+            source_uri=source_uri or f"sdk://{display_name}",
+            display_name=display_name,
+            content=text,
+            mime_type="text/markdown" if display_name.endswith(".md") else "text/plain",
+            metadata=metadata or {},
+            acl=ACL(
+                visibility=visibility,
+                owner_id=owner_id,
+                allowed_users=allowed_users or [],
+                allowed_roles=allowed_roles or [],
+            ),
+        )
+        return await self.ingest(doc)
 
     async def sync_source(
         self,
@@ -266,6 +313,96 @@ class AnchorEngine:
             max_tokens=max_tokens,
         ):
             yield ev, data
+
+    async def delete_document(
+        self,
+        document_id: str,
+        *,
+        tenant_id: str = "default",
+        collection_id: str | None = None,
+    ) -> int:
+        """Delete a single document and invalidate affected collection cache."""
+        if not self._initialized:
+            await self.initialize(warmup=False)
+        target_col = collection_id or self.config.collection
+        deleted = await self.store.delete_document(tenant_id, target_col, document_id)
+        if deleted:
+            await self.cache.invalidate_collection(tenant_id, target_col)
+            await self.audit_logger.record(
+                AuditEvent(
+                    tenant_id=tenant_id,
+                    user_id="system",
+                    action="delete_document",
+                    collection_id=target_col,
+                    trace_id=new_id("er"),
+                    outcome=f"deleted_chunks={deleted}",
+                )
+            )
+        return deleted
+
+    async def delete_by_source(
+        self,
+        source_uri: str,
+        *,
+        tenant_id: str = "default",
+        collection_id: str | None = None,
+    ) -> int:
+        """Delete all documents matching source_uri and clear semantic cache."""
+        if not self._initialized:
+            await self.initialize(warmup=False)
+        target_col = collection_id or self.config.collection
+        deleted = await self.store.delete_by_source(tenant_id, target_col, source_uri)
+        if deleted:
+            await self.cache.invalidate_collection(tenant_id, target_col)
+        return deleted
+
+    async def erase_owner_data(
+        self,
+        owner_id: str,
+        *,
+        tenant_id: str = "default",
+        collection_id: str | None = None,
+    ) -> int:
+        """GDPR/CCPA right-to-erasure: delete all data owned by owner_id and flush cache."""
+        if not self._initialized:
+            await self.initialize(warmup=False)
+        collections = (
+            [collection_id]
+            if collection_id is not None
+            else [c.collection_id for c in await self.store.list_collections(tenant_id)]
+        )
+        total_deleted = 0
+        for col_id in collections:
+            deleted = await self.store.delete_by_owner(tenant_id, col_id, owner_id)
+            if deleted:
+                total_deleted += deleted
+                await self.cache.invalidate_collection(tenant_id, col_id)
+        await self.audit_logger.record(
+            AuditEvent(
+                tenant_id=tenant_id,
+                user_id=owner_id,
+                action="erase_owner_data",
+                collection_id=collection_id,
+                trace_id=new_id("er"),
+                outcome=f"deleted_chunks={total_deleted}",
+            )
+        )
+        return total_deleted
+
+    def compliance_report(
+        self,
+        *,
+        host: str = "127.0.0.1",
+        allow_anonymous: bool = True,
+    ) -> ComplianceReport:
+        """Run legal, privacy, security, and responsible-AI compliance checks on this engine."""
+        return evaluate_compliance(
+            self.config,
+            host=host,
+            allow_anonymous=allow_anonymous,
+            auth_manager=self.auth,
+            providers=self.providers,
+        )
 
     async def rollback(
         self, tenant_id: str, collection_id: str, target_generation_id: str | None = None

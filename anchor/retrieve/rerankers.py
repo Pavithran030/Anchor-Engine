@@ -107,7 +107,7 @@ class SentenceTransformerCrossEncoderReranker:
             from sentence_transformers import CrossEncoder  # type: ignore[import-not-found]
         except ImportError as exc:
             raise AnchorError(
-                "SentenceTransformerCrossEncoderReranker requires 'anchor-rag[local-ml]'."
+                "SentenceTransformerCrossEncoderReranker requires 'anchor-engine[local-ml]'."
             ) from exc
         self._model_name = model_name
         self._model: Any = CrossEncoder(model_name, device=device)

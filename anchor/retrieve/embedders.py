@@ -190,7 +190,7 @@ class SentenceTransformerEmbedder:
             from sentence_transformers import SentenceTransformer  # type: ignore[import-not-found]
         except ImportError as exc:
             raise AnchorError(
-                "SentenceTransformerEmbedder requires optional extra 'anchor-rag[local-ml]'."
+                "SentenceTransformerEmbedder requires optional extra 'anchor-engine[local-ml]'."
             ) from exc
         self._model_name = model_name
         self._model: Any = SentenceTransformer(model_name, device=device)

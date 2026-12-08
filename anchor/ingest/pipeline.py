@@ -80,6 +80,7 @@ class IngestionPipeline:
             pdf_cascade=list(self.config.ingestion.pdf.cascade),
             ocr_dpi=self.config.ingestion.pdf.ocr_dpi,
             ocr_fn=self.ocr_fn,
+            pdf_engine=self.config.ingestion.pdf.engine,
         )
 
         parsed, gate_report = apply_quality_gates(

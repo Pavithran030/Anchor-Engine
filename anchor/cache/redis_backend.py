@@ -9,7 +9,7 @@ from anchor.core.errors import AnchorError
 
 
 class RedisCacheBackend:
-    """Redis-backed CacheBackend (requires optional extra 'anchor-rag[redis]')."""
+    """Redis-backed CacheBackend (requires optional extra 'anchor-engine[redis]')."""
 
     def __init__(self, redis_url: str = "redis://localhost:6379/0", *, prefix: str = "anchor:cache") -> None:
         self.redis_url = redis_url
@@ -21,7 +21,7 @@ class RedisCacheBackend:
             import redis.asyncio as aioredis  # type: ignore[import-not-found]
         except ImportError as exc:
             raise AnchorError(
-                "RedisCacheBackend requires optional extra 'anchor-rag[redis]'."
+                "RedisCacheBackend requires optional extra 'anchor-engine[redis]'."
             ) from exc
         self._client = aioredis.from_url(self.redis_url, decode_responses=True)
 

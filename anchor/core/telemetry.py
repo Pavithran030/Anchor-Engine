@@ -19,7 +19,7 @@ from anchor.core.models import Lane, QueryTrace, TraceStep
 _DEFAULT_TRACER_INITIALIZED = False
 
 
-def get_tracer(service_name: str = "anchor-rag") -> otel_trace.Tracer:
+def get_tracer(service_name: str = "anchor-engine") -> otel_trace.Tracer:
     """Return configured OpenTelemetry tracer without forcing external OTLP export."""
     global _DEFAULT_TRACER_INITIALIZED
     if not _DEFAULT_TRACER_INITIALIZED:
@@ -140,7 +140,7 @@ class TraceRecorder:
         *,
         metrics: MetricsRegistry | None = None,
         max_traces: int = 500,
-        service_name: str = "anchor-rag",
+        service_name: str = "anchor-engine",
     ) -> None:
         self.metrics = metrics or MetricsRegistry()
         self._max_traces = max_traces
