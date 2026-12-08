@@ -1,0 +1,265 @@
+"""Ingestion connectors: local filesystem, git repo, SQL database attach, web crawler, and push API."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+import subprocess
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+
+from anchor.core.errors import IngestionError, ValidationError
+from anchor.core.models import ACL, DocumentInput
+from anchor.security.ssrf import validate_outbound_url
+
+_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".anchor_data"}
+_DEFAULT_EXTS = {".md", ".markdown", ".txt", ".pdf", ".html", ".htm", ".py", ".json", ".jsonl", ".csv", ".docx", ".pptx", ".xlsx"}
+
+
+class LocalFilesystemConnector:
+    """Safely walks a local directory and yields DocumentInput objects."""
+
+    @property
+    def source_type(self) -> str:
+        return "filesystem"
+
+    async def fetch_documents(self, config: dict[str, Any]) -> list[DocumentInput]:
+        root = Path(str(config["root_dir"])).resolve()
+        if not root.exists() or not root.is_dir():
+            raise IngestionError(f"Directory does not exist: {root}")
+        extensions = set(config.get("extensions") or _DEFAULT_EXTS)
+        tenant_id = str(config.get("tenant_id", "default"))
+        collection_id = str(config.get("collection_id", "default"))
+        acl = ACL.model_validate(config.get("acl") or {"visibility": "public"})
+
+        docs: list[DocumentInput] = []
+        for path in sorted(root.rglob("*")):
+            if not path.is_file():
+                continue
+            rel_parts = path.relative_to(root).parts
+            if any(part.startswith(".") or part in _SKIP_DIRS for part in rel_parts):
+                continue
+            resolved = path.resolve()
+            if not resolved.is_relative_to(root):
+                continue
+            if extensions and path.suffix.lower() not in extensions:
+                continue
+
+            raw = path.read_bytes()
+            rel_posix = path.relative_to(root).as_posix()
+            docs.append(
+                DocumentInput(
+                    tenant_id=tenant_id,
+                    collection_id=collection_id,
+                    source_uri=f"fs://{rel_posix}",
+                    display_name=path.name,
+                    content=raw,
+                    metadata={"relative_path": rel_posix, "source_type": "filesystem"},
+                    acl=acl,
+                )
+            )
+        return docs
+
+
+class GitRepoConnector:
+    """Indexes tracked files in a local Git repository with latest commit metadata."""
+
+    @property
+    def source_type(self) -> str:
+        return "git"
+
+    async def fetch_documents(self, config: dict[str, Any]) -> list[DocumentInput]:
+        repo_dir = Path(str(config["repo_dir"])).resolve()
+        if not (repo_dir / ".git").exists():
+            raise IngestionError(f"Not a git repository: {repo_dir}")
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "ls-files"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        head_sha = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout.strip()
+
+        extensions = set(config.get("extensions") or _DEFAULT_EXTS)
+        tenant_id = str(config.get("tenant_id", "default"))
+        collection_id = str(config.get("collection_id", "default"))
+        acl = ACL.model_validate(config.get("acl") or {"visibility": "public"})
+
+        docs: list[DocumentInput] = []
+        for rel in sorted(proc.stdout.splitlines()):
+            file_path = (repo_dir / rel).resolve()
+            if not file_path.is_file() or not file_path.is_relative_to(repo_dir):
+                continue
+            if extensions and file_path.suffix.lower() not in extensions:
+                continue
+            docs.append(
+                DocumentInput(
+                    tenant_id=tenant_id,
+                    collection_id=collection_id,
+                    source_uri=f"git://{rel}",
+                    display_name=rel,
+                    content=file_path.read_bytes(),
+                    metadata={"git_commit": head_sha, "source_type": "git"},
+                    acl=acl,
+                )
+            )
+        return docs
+
+
+class SQLTableConnector:
+    """Attaches to an existing SQLite or PostgreSQL table and maps rows into ACL-aware documents."""
+
+    @property
+    def source_type(self) -> str:
+        return "sql_table"
+
+    @staticmethod
+    def _validate_ident(name: str) -> str:
+        if not _SQL_IDENT_RE.match(name):
+            raise ValidationError(f"Unsafe SQL identifier rejected: {name!r}")
+        return name
+
+    async def fetch_documents(self, config: dict[str, Any]) -> list[DocumentInput]:
+        dsn = str(config["dsn"])
+        table = self._validate_ident(str(config["table"]))
+        text_cols = [self._validate_ident(str(c)) for c in config["text_cols"]]
+        id_col = self._validate_ident(str(config.get("id_col", "id")))
+        acl_col = self._validate_ident(str(config["acl_col"])) if config.get("acl_col") else None
+        limit = int(config.get("limit", 1000))
+        tenant_id = str(config.get("tenant_id", "default"))
+        collection_id = str(config.get("collection_id", "default"))
+
+        select_cols = [id_col, *text_cols]
+        if acl_col and acl_col not in select_cols:
+            select_cols.append(acl_col)
+        sql = f"SELECT {', '.join(select_cols)} FROM {table} LIMIT ?"
+
+        if dsn.startswith("sqlite:///"):
+            db_file = dsn[len("sqlite:///") :]
+            conn = sqlite3.connect(db_file)
+            conn.row_factory = sqlite3.Row
+            try:
+                rows = [dict(r) for r in conn.execute(sql, (limit,)).fetchall()]
+            finally:
+                conn.close()
+        elif dsn.startswith(("postgres://", "postgresql://")):
+            try:
+                import psycopg  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise IngestionError(
+                    "PostgreSQL attach requires optional extra 'anchor-rag[postgres]'."
+                ) from exc
+            pg_sql = f"SELECT {', '.join(select_cols)} FROM {table} LIMIT %s"
+            async with await psycopg.AsyncConnection.connect(dsn) as conn, conn.cursor() as cur:
+                await cur.execute(pg_sql, (limit,))
+                col_names = [desc[0] for desc in cur.description]
+                rows = [dict(zip(col_names, r, strict=True)) for r in await cur.fetchall()]
+        else:
+            raise ValidationError(f"Unsupported SQL DSN scheme: {urlparse(dsn).scheme!r}")
+
+        docs: list[DocumentInput] = []
+        for row in rows:
+            row_id = str(row[id_col])
+            parts = [f"{col}: {row[col]}" for col in text_cols if row.get(col) is not None]
+            if not parts:
+                continue
+            if acl_col and row.get(acl_col):
+                acl_val = str(row[acl_col])
+                acl = ACL(visibility="restricted", allowed_roles=[acl_val], allowed_users=[acl_val])
+            else:
+                acl = ACL(visibility="public")
+            docs.append(
+                DocumentInput(
+                    document_id=f"{table}_{row_id}",
+                    tenant_id=tenant_id,
+                    collection_id=collection_id,
+                    source_uri=f"db://{table}/{row_id}",
+                    display_name=f"{table} #{row_id}",
+                    content="\n".join(parts),
+                    mime_type="text/plain",
+                    metadata={"table": table, "row_id": row_id, "source_type": "sql_table"},
+                    acl=acl,
+                )
+            )
+        return docs
+
+
+class WebCrawlerConnector:
+    """SSRF-safe web page fetcher converting fetched HTML into DocumentInput."""
+
+    @property
+    def source_type(self) -> str:
+        return "web"
+
+    async def fetch_documents(self, config: dict[str, Any]) -> list[DocumentInput]:
+        urls = [str(u) for u in config.get("urls", [])]
+        allowed_domains = config.get("allowed_domains")
+        allow_http = bool(config.get("allow_http", False))
+        resolve_dns = bool(config.get("resolve_dns", True))
+        tenant_id = str(config.get("tenant_id", "default"))
+        collection_id = str(config.get("collection_id", "default"))
+        acl = ACL.model_validate(config.get("acl") or {"visibility": "public"})
+
+        docs: list[DocumentInput] = []
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+            for url in urls:
+                safe_url = validate_outbound_url(
+                    url,
+                    allowed_domains=allowed_domains,
+                    allow_http=allow_http,
+                    resolve_dns=resolve_dns,
+                )
+                resp = await client.get(safe_url)
+                resp.raise_for_status()
+                ctype = resp.headers.get("content-type", "text/html").split(";")[0].strip()
+                docs.append(
+                    DocumentInput(
+                        tenant_id=tenant_id,
+                        collection_id=collection_id,
+                        source_uri=safe_url,
+                        display_name=urlparse(safe_url).path.strip("/") or urlparse(safe_url).netloc,
+                        public_url=safe_url,
+                        content=resp.text,
+                        mime_type=ctype,
+                        metadata={"source_type": "web", "status_code": resp.status_code},
+                        acl=acl,
+                    )
+                )
+        return docs
+
+
+class PushApiConnector:
+    """Normalizes direct push payloads into DocumentInput objects."""
+
+    @property
+    def source_type(self) -> str:
+        return "push"
+
+    async def fetch_documents(self, config: dict[str, Any]) -> list[DocumentInput]:
+        raw_docs = config.get("documents", [])
+        return [DocumentInput.model_validate(d) for d in raw_docs]
+
+
+def get_connector(source_type: str) -> LocalFilesystemConnector | GitRepoConnector | SQLTableConnector | WebCrawlerConnector | PushApiConnector:
+    """Instantiate connector by source type name."""
+    mapping = {
+        "filesystem": LocalFilesystemConnector,
+        "git": GitRepoConnector,
+        "sql_table": SQLTableConnector,
+        "web": WebCrawlerConnector,
+        "push": PushApiConnector,
+    }
+    cls = mapping.get(source_type)
+    if cls is None:
+        raise ValidationError(f"Unknown connector source_type: {source_type!r}")
+    return cls()

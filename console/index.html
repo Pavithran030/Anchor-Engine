@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Anchor — Retrieval &amp; CRAG Telemetry Console</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="rail">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">A</div>
+        <div>
+          <div class="brand-title">Anchor</div>
+          <div class="brand-sub">Local Engine v0.1</div>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="Console Sections">
+        <button class="nav-btn active" data-view="workbench">Query Workbench</button>
+        <button class="nav-btn" data-view="collections">Collections &amp; Docs</button>
+        <button class="nav-btn" data-view="eval">Eval &amp; AutoTune</button>
+        <button class="nav-btn" data-view="audit">Audit &amp; Traces</button>
+      </nav>
+
+      <section class="panel compact identity-box">
+        <div class="section-label">Caller Context</div>
+        <label class="field">
+          <span>API Key (optional)</span>
+          <input id="apiKeyInput" type="password" placeholder="X-API-Key" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span>Tenant / User / Roles</span>
+          <input id="tenantInput" type="text" value="default" placeholder="tenant" />
+        </label>
+        <div class="split-2">
+          <input id="userInput" type="text" value="local-user" placeholder="user" />
+          <input id="rolesInput" type="text" value="" placeholder="roles (csv)" />
+        </div>
+        <div class="status-pill-row">
+          <span id="healthBadge" class="badge badge-neutral">Checking…</span>
+          <span id="cacheStatsBadge" class="badge badge-neutral">Cache: 0</span>
+        </div>
+      </section>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1 id="viewTitle">Query &amp; CRAG Workbench</h1>
+          <p class="subtitle">Test hybrid retrieval, live SSE pipeline steps, citations, and chunk score breakdowns.</p>
+        </div>
+        <div class="topbar-actions">
+          <label class="inline-field">
+            <span>Collection</span>
+            <select id="collectionSelect"></select>
+          </label>
+          <button id="refreshBtn" class="btn btn-secondary" type="button">Refresh</button>
+        </div>
+      </header>
+
+      <!-- View 1: Workbench -->
+      <section id="view-workbench" class="view active">
+        <div class="grid-2">
+          <div class="panel">
+            <form id="queryForm" class="query-form">
+              <label class="field">
+                <span>Ask or Search Indexed Corpus</span>
+                <textarea id="queryInput" rows="3" placeholder="e.g., How does Anchor handle generation rollback and cache invalidation?"></textarea>
+              </label>
+              <div class="actions-row">
+                <button class="btn btn-primary" type="submit">Stream Answer (SSE)</button>
+                <button id="searchOnlyBtn" class="btn btn-secondary" type="button">Inspect Retrieval Only</button>
+              </div>
+            </form>
+
+            <div class="meta-strip" id="answerMetaStrip">
+              <span>Lane: <strong id="metaLane">—</strong></span>
+              <span>Generation: <strong id="metaGen">—</strong></span>
+              <span>Provider: <strong id="metaProvider">—</strong></span>
+              <span>Latency: <strong id="metaLatency">—</strong></span>
+            </div>
+
+            <div class="answer-box" id="answerOutput">
+              <div class="empty-hint">Submit a query to watch live CRAG state transitions and grounded citations.</div>
+            </div>
+
+            <div class="citations-list" id="citationsOutput"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Pipeline Execution Steps</h2>
+              <span class="mono-dim" id="traceIdLabel">trace: —</span>
+            </div>
+            <div id="stepsTimeline" class="steps-timeline">
+              <div class="empty-hint">No trace active yet.</div>
+            </div>
+
+            <div class="panel-head spaced-top">
+              <h2>Why Was This Chunk Returned?</h2>
+            </div>
+            <div id="whyInspector" class="why-list">
+              <div class="empty-hint">Click "Inspect Retrieval Only" to see per-arm BM25, dense cosine, RRF, and calibrated rerank scores.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 2: Collections & Docs -->
+      <section id="view-collections" class="view">
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Ingest Document</h2>
+            </div>
+            <form id="ingestForm" class="stack-form">
+              <div class="split-2">
+                <label class="field">
+                  <span>Collection ID</span>
+                  <input id="ingCollection" type="text" value="default" required />
+                </label>
+                <label class="field">
+                  <span>Display Name</span>
+                  <input id="ingDisplayName" type="text" value="notes.md" required />
+                </label>
+              </div>
+              <div class="split-2">
+                <label class="field">
+                  <span>Visibility</span>
+                  <select id="ingVisibility">
+                    <option value="public">public</option>
+                    <option value="restricted" selected>restricted</option>
+                    <option value="private">private</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Allowed Roles (csv)</span>
+                  <input id="ingRoles" type="text" placeholder="eng,ml" />
+                </label>
+              </div>
+              <label class="field">
+                <span>Content (Markdown / Text)</span>
+                <textarea id="ingContent" rows="6" placeholder="# Section&#10;Paste knowledge base text here..." required></textarea>
+              </label>
+              <button class="btn btn-primary" type="submit">Ingest &amp; Index</button>
+              <div id="ingestStatus" class="status-msg"></div>
+            </form>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Active Documents &amp; Generations</h2>
+              <button id="rollbackBtn" class="btn btn-secondary" type="button">Rollback Generation</button>
+            </div>
+            <div id="collectionsMeta" class="mono-box"></div>
+            <div id="documentsTable" class="table-wrap"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 3: Eval & AutoTune -->
+      <section id="view-eval" class="view">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Synthetic Eval &amp; Lane Quality Check</h2>
+            <button id="runSynthEvalBtn" class="btn btn-primary" type="button">Generate Synthetic Set &amp; Run Eval</button>
+          </div>
+          <div id="evalOutput" class="mono-box">Click to sample the active collection, inspect cost estimate, and run lane-aware evaluation.</div>
+        </div>
+      </section>
+
+      <!-- View 4: Audit & Traces -->
+      <section id="view-audit" class="view">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Admin Audit Log &amp; Recent Traces</h2>
+            <div class="inline-group">
+              <input id="adminKeyInput" type="password" placeholder="X-Admin-Key" autocomplete="off" />
+              <button id="loadAuditBtn" class="btn btn-secondary" type="button">Load Audit &amp; Traces</button>
+            </div>
+          </div>
+          <div id="auditOutput" class="table-wrap">
+            <div class="empty-hint">Enter the configured Admin Key (if enabled) and click Load Audit &amp; Traces.</div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

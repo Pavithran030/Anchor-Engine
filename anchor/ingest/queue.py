@@ -1,0 +1,225 @@
+"""Persistent SQLite job queue with idempotency keys, retries, and dead-letter handling."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from anchor.core.models import JobRecord, new_id, utc_now
+
+
+class SQLitePersistentJobQueue:
+    """SQLite WAL-backed job queue supporting retries, dead-lettering, and idempotency."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self._conn: sqlite3.Connection | None = None
+        self._lock = asyncio.Lock()
+
+    async def initialize(self) -> None:
+        async with self._lock:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS jobs (
+                    job_id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    collection_id TEXT NOT NULL,
+                    job_type TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL DEFAULT 3,
+                    payload_json TEXT NOT NULL,
+                    result_json TEXT NOT NULL DEFAULT '{}',
+                    error_message TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (tenant_id, collection_id, idempotency_key)
+                )
+                """
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status, created_at ASC)"
+            )
+            self._conn.commit()
+
+    async def close(self) -> None:
+        async with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+    def _require_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise RuntimeError("SQLitePersistentJobQueue must be initialized before use")
+        return self._conn
+
+    @staticmethod
+    def _row_to_job(row: sqlite3.Row) -> JobRecord:
+        return JobRecord(
+            job_id=row["job_id"],
+            tenant_id=row["tenant_id"],
+            collection_id=row["collection_id"],
+            job_type=row["job_type"],
+            idempotency_key=row["idempotency_key"],
+            status=row["status"],
+            attempts=row["attempts"],
+            max_attempts=row["max_attempts"],
+            payload=json.loads(row["payload_json"]),
+            result=json.loads(row["result_json"]),
+            error_message=row["error_message"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+        )
+
+    async def enqueue(
+        self,
+        *,
+        tenant_id: str,
+        collection_id: str,
+        job_type: str,
+        idempotency_key: str,
+        payload: dict[str, Any],
+        max_attempts: int = 3,
+    ) -> JobRecord:
+        conn = self._require_conn()
+        async with self._lock:
+            existing = conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE tenant_id = ? AND collection_id = ? AND idempotency_key = ?
+                """,
+                (tenant_id, collection_id, idempotency_key),
+            ).fetchone()
+            if existing is not None:
+                return self._row_to_job(existing)
+
+            job_id = new_id("job")
+            now = utc_now().isoformat()
+            conn.execute(
+                """
+                INSERT INTO jobs (
+                    job_id, tenant_id, collection_id, job_type, idempotency_key,
+                    status, attempts, max_attempts, payload_json, result_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, '{}', ?, ?)
+                """,
+                (
+                    job_id,
+                    tenant_id,
+                    collection_id,
+                    job_type,
+                    idempotency_key,
+                    max_attempts,
+                    json.dumps(payload),
+                    now,
+                    now,
+                ),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            assert row is not None
+            return self._row_to_job(row)
+
+    async def claim_next(self) -> JobRecord | None:
+        conn = self._require_conn()
+        async with self._lock:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE status = 'pending' ORDER BY created_at ASC LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            now = utc_now().isoformat()
+            conn.execute(
+                "UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE job_id = ?",
+                (now, row["job_id"]),
+            )
+            conn.commit()
+            claimed = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (row["job_id"],)).fetchone()
+            assert claimed is not None
+            return self._row_to_job(claimed)
+
+    async def mark_completed(self, job_id: str, result: dict[str, Any] | None = None) -> JobRecord | None:
+        conn = self._require_conn()
+        async with self._lock:
+            now = utc_now().isoformat()
+            conn.execute(
+                "UPDATE jobs SET status = 'completed', result_json = ?, error_message = NULL, updated_at = ? WHERE job_id = ?",
+                (json.dumps(result or {}), now, job_id),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return self._row_to_job(row) if row is not None else None
+
+    async def mark_failed(self, job_id: str, error_message: str) -> JobRecord | None:
+        conn = self._require_conn()
+        async with self._lock:
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                return None
+            next_status = "dead_letter" if row["attempts"] >= row["max_attempts"] else "pending"
+            now = utc_now().isoformat()
+            conn.execute(
+                "UPDATE jobs SET status = ?, error_message = ?, updated_at = ? WHERE job_id = ?",
+                (next_status, error_message[:1000], now, job_id),
+            )
+            conn.commit()
+            updated = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return self._row_to_job(updated) if updated is not None else None
+
+    async def retry_job(self, job_id: str) -> JobRecord | None:
+        conn = self._require_conn()
+        async with self._lock:
+            now = utc_now().isoformat()
+            conn.execute(
+                "UPDATE jobs SET status = 'pending', attempts = 0, error_message = NULL, updated_at = ? WHERE job_id = ?",
+                (now, job_id),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return self._row_to_job(row) if row is not None else None
+
+    async def get(self, job_id: str) -> JobRecord | None:
+        conn = self._require_conn()
+        async with self._lock:
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return self._row_to_job(row) if row is not None else None
+
+    async def list_jobs(
+        self, tenant_id: str, *, collection_id: str | None = None, limit: int = 50
+    ) -> list[JobRecord]:
+        conn = self._require_conn()
+        clauses = ["tenant_id = ?"]
+        params: list[Any] = [tenant_id]
+        if collection_id is not None:
+            clauses.append("collection_id = ?")
+            params.append(collection_id)
+        params.append(limit)
+        async with self._lock:
+            rows = conn.execute(
+                f"SELECT * FROM jobs WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+            return [self._row_to_job(r) for r in rows]
+
+    async def queue_depth(self) -> dict[str, int]:
+        conn = self._require_conn()
+        async with self._lock:
+            rows = conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM jobs GROUP BY status"
+            ).fetchall()
+        counts = {r["status"]: int(r["cnt"]) for r in rows}
+        return {
+            "pending": counts.get("pending", 0),
+            "running": counts.get("running", 0),
+            "completed": counts.get("completed", 0),
+            "dead_letter": counts.get("dead_letter", 0),
+        }
