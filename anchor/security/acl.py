@@ -24,6 +24,15 @@ def is_principal_authorized(principal: Principal, acl: ACL, *, tenant_id: str | 
     return bool(principal.roles and set(principal.roles) & set(acl.allowed_roles))
 
 
+def can_manage_document(principal: Principal, acl: ACL, *, tenant_id: str) -> bool:
+    """Write authorization: tenant admins, or the document's owner, may modify a document."""
+    if principal.tenant_id != tenant_id:
+        return False
+    if principal.is_admin:
+        return True
+    return bool(acl.owner_id) and acl.owner_id == principal.user_id
+
+
 def compile_sqlite_acl_where(
     principal: Principal,
     alias: str = "c",

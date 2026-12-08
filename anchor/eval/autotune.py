@@ -107,7 +107,7 @@ async def run_autotune(
     max_trials: int = 6,
 ) -> AutoTuneReport:
     """Run staged AutoTune v1 search and emit Pareto-optimal YAML recommendation."""
-    search_grid = [
+    search_grid: list[dict[str, Any]] = [
         {"chunk_size": 500, "chunk_overlap": 80, "dense_weight": 1.0, "sparse_weight": 1.0, "simple_top_k": 3},
         {"chunk_size": 800, "chunk_overlap": 100, "dense_weight": 1.0, "sparse_weight": 1.0, "simple_top_k": 3},
         {"chunk_size": 800, "chunk_overlap": 120, "dense_weight": 1.3, "sparse_weight": 0.8, "simple_top_k": 4},

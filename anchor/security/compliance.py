@@ -41,7 +41,7 @@ def evaluate_compliance(
     config: PipelineConfig,
     *,
     host: str = "127.0.0.1",
-    allow_anonymous: bool = True,
+    allow_anonymous: bool = False,
     auth_manager: AuthManager | None = None,
     providers: list[LLMProvider] | None = None,
 ) -> ComplianceReport:
@@ -198,6 +198,7 @@ def evaluate_compliance(
     # 7. Security: Network exposure, CORS, and authentication posture
     is_local_bind = host in {"127.0.0.1", "localhost", "::1"}
     has_auth = bool(auth_manager and auth_manager.has_configured_keys())
+    anonymous_effective = bool(allow_anonymous) and not has_auth
     has_wildcard_cors = "*" in config.security.cors_origins
     if has_wildcard_cors:
         findings.append(
@@ -209,7 +210,7 @@ def evaluate_compliance(
                 remediation="Specify explicit trusted origins in security.cors_origins.",
             )
         )
-    elif not is_local_bind and allow_anonymous and not has_auth:
+    elif not is_local_bind and anonymous_effective:
         findings.append(
             ComplianceFinding(
                 code="SECURITY_NETWORK_AUTH",
@@ -219,6 +220,16 @@ def evaluate_compliance(
                 remediation="Configure ANCHOR_API_KEYS/ANCHOR_JWT_SECRET and run with --require-auth.",
             )
         )
+    elif not is_local_bind and not has_auth:
+        findings.append(
+            ComplianceFinding(
+                code="SECURITY_NETWORK_AUTH",
+                category="security",
+                severity="warn",
+                message=f"Binding on '{host}' without API keys or a JWT secret: every request will be rejected.",
+                remediation="Configure ANCHOR_API_KEYS and/or ANCHOR_JWT_SECRET.",
+            )
+        )
     else:
         findings.append(
             ComplianceFinding(
@@ -226,6 +237,32 @@ def evaluate_compliance(
                 category="security",
                 severity="pass",
                 message="Network bind, CORS origins, and authentication settings are safely configured.",
+            )
+        )
+
+    # 7b. Security: admin key strength
+    admin_key = getattr(auth_manager, "_admin_key", "") if auth_manager else ""
+    if admin_key and len(admin_key) < 24:
+        findings.append(
+            ComplianceFinding(
+                code="SECURITY_ADMIN_KEY",
+                category="security",
+                severity="warn",
+                message="ANCHOR_ADMIN_KEY is shorter than 24 characters.",
+                remediation="Use a long random admin key, e.g. `python -c \"import secrets;print(secrets.token_urlsafe(32))\"`.",
+            )
+        )
+
+    # 7c. Security: network-triggerable connectors
+    risky = sorted(set(config.security.sources.allowed_types) & {"filesystem", "git", "sql_table"})
+    if risky:
+        findings.append(
+            ComplianceFinding(
+                code="SECURITY_SOURCE_POLICY",
+                category="security",
+                severity="warn",
+                message=f"Admins may trigger server-side connectors over the API: {risky}.",
+                remediation="Keep security.sources.filesystem_roots / sql_dsns as narrow as possible.",
             )
         )
 

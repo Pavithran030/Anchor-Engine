@@ -57,7 +57,7 @@ def test_sse_streaming_and_openai_compatible_chat_completions(tmp_path: Path) ->
         oai_resp = client.post(
             "/v1/chat/completions",
             json={
-                "model": "anchor-engine",
+                "model": "anchor-rag",
                 "messages": [{"role": "user", "content": "What streaming events does Anchor emit?"}],
                 "stream": False,
             },
@@ -75,7 +75,7 @@ def test_sse_streaming_and_openai_compatible_chat_completions(tmp_path: Path) ->
             "POST",
             "/v1/chat/completions",
             json={
-                "model": "anchor-engine",
+                "model": "anchor-rag",
                 "messages": [{"role": "user", "content": "Tell me about /v1/chat/completions"}],
                 "stream": True,
             },

@@ -1,10 +1,10 @@
 # Third-Party Software Licenses
 
-`anchor-engine` is distributed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
+`anchor-rag` is distributed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 
 ## 1. Default Core Runtime Dependencies (Permissive / Apache-2.0 Compatible)
 
-Installing `pip install anchor-engine` installs **only** permissive dependencies:
+Installing `pip install anchor-rag` installs **only** permissive dependencies:
 
 | Package | Purpose | License |
 |---|---|---|
@@ -31,7 +31,7 @@ Installing `pip install anchor-engine` installs **only** permissive dependencies
 
 *(Transitive dependencies include `starlette`, `sse-starlette`, `httpcore`, `h11`, `anyio`, `certifi` (MPL-2.0 file-level), `cryptography` (Apache-2.0 OR BSD-3-Clause), `click`, `markdown-it-py`, `rich`, `pillow` (MIT-CMU), `protobuf` (BSD-3-Clause), etc.)*
 
-## 2. Optional Extras (`pip install anchor-engine[<extra>]`)
+## 2. Optional Extras (`pip install anchor-rag[<extra>]`)
 
 | Extra | Package | License | Legal Notice |
 |---|---|---|---|

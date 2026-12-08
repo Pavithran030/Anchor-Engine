@@ -150,8 +150,8 @@ class InMemoryStore:
             raise CollectionNotFoundError(f"Collection not found: {tenant_id}/{collection_id}")
         if target_generation_id is None:
             candidates = [
-                g
-                for (t, cid, _), g in self._generations.items()
+                (order, g)
+                for order, ((t, cid, _), g) in enumerate(self._generations.items())
                 if t == tenant_id
                 and cid == collection_id
                 and g.generation_id != col.active_generation_id
@@ -159,8 +159,8 @@ class InMemoryStore:
             ]
             if not candidates:
                 raise GenerationNotFoundError("No retired generation available to roll back to")
-            candidates.sort(key=lambda g: g.created_at, reverse=True)
-            target_generation_id = candidates[0].generation_id
+            candidates.sort(key=lambda item: (item[1].activated_at or item[1].created_at, item[0]), reverse=True)
+            target_generation_id = candidates[0][1].generation_id
         return await self.activate_generation(tenant_id, collection_id, target_generation_id)
 
     async def list_generations(self, tenant_id: str, collection_id: str) -> list[IndexGeneration]:
@@ -196,7 +196,7 @@ class InMemoryStore:
             del self._chunks[k]
 
         for chunk in chunks:
-            c_copy = chunk.model_copy(update={"generation_id": gen_id})
+            c_copy = chunk.model_copy(update={"generation_id": gen_id}, deep=True)
             self._chunks[(c_copy.tenant_id, c_copy.collection_id, gen_id, c_copy.chunk_id)] = c_copy
 
         if gen_id == col.active_generation_id:
@@ -245,86 +245,123 @@ class InMemoryStore:
         docs.sort(key=lambda d: d.created_at, reverse=True)
         return docs[offset : offset + limit]
 
-    async def _delete_doc_ids(
-        self, tenant_id: str, collection_id: str, generation_id: str, doc_ids: set[str]
-    ) -> int:
-        if not doc_ids:
+    def _refresh_generation(self, tenant_id: str, collection_id: str, generation_id: str) -> None:
+        col = self._collections.get((tenant_id, collection_id))
+        if col is not None and col.active_generation_id == generation_id:
+            self._recompute_collection_state(tenant_id, collection_id)
+            return
+        gen = self._generations.get((tenant_id, collection_id, generation_id))
+        if gen is None:
+            return
+        gen_chunks = [
+            c
+            for (t, cid, gid, _), c in self._chunks.items()
+            if t == tenant_id and cid == collection_id and gid == generation_id
+        ]
+        gen.chunk_count = len(gen_chunks)
+        gen.version_fingerprint = compute_collection_fingerprint(
+            (c.chunk_id, c.acl) for c in gen_chunks
+        )
+
+    async def _delete_matching(self, tenant_id: str, collection_id: str, predicate: Any) -> int:
+        """Delete matching documents from *every* generation (erasure must survive rollback)."""
+        doc_keys = [
+            k
+            for k, d in self._documents.items()
+            if k[0] == tenant_id and k[1] == collection_id and predicate(d)
+        ]
+        if not doc_keys:
             return 0
-        for did in doc_ids:
-            self._documents.pop((tenant_id, collection_id, generation_id, did), None)
+        touched = {(k[2], k[3]) for k in doc_keys}
+        for k in doc_keys:
+            del self._documents[k]
         chunk_keys = [
             k
             for k, c in self._chunks.items()
-            if k[0] == tenant_id
-            and k[1] == collection_id
-            and k[2] == generation_id
-            and c.document_id in doc_ids
+            if k[0] == tenant_id and k[1] == collection_id and (k[2], c.document_id) in touched
         ]
         for k in chunk_keys:
             del self._chunks[k]
-        self._recompute_collection_state(tenant_id, collection_id)
-        return len(doc_ids)
+        for gen_id in {g for g, _ in touched}:
+            self._refresh_generation(tenant_id, collection_id, gen_id)
+        return len({doc_id for _, doc_id in touched})
 
     async def delete_document(self, tenant_id: str, collection_id: str, document_id: str) -> int:
-        col = await self.get_collection(tenant_id, collection_id)
-        if col is None:
-            return 0
-        if (tenant_id, collection_id, col.active_generation_id, document_id) not in self._documents:
-            return 0
-        return await self._delete_doc_ids(
-            tenant_id, collection_id, col.active_generation_id, {document_id}
+        return await self._delete_matching(
+            tenant_id, collection_id, lambda d: d.document_id == document_id
         )
 
     async def delete_by_source(self, tenant_id: str, collection_id: str, source_uri: str) -> int:
-        col = await self.get_collection(tenant_id, collection_id)
-        if col is None:
-            return 0
-        doc_ids = {
-            d.document_id
-            for (t, cid, gid, _), d in self._documents.items()
-            if t == tenant_id
-            and cid == collection_id
-            and gid == col.active_generation_id
-            and d.source_uri == source_uri
-        }
-        return await self._delete_doc_ids(tenant_id, collection_id, col.active_generation_id, doc_ids)
+        return await self._delete_matching(
+            tenant_id, collection_id, lambda d: d.source_uri == source_uri
+        )
 
     async def delete_by_owner(self, tenant_id: str, collection_id: str, owner_id: str) -> int:
-        col = await self.get_collection(tenant_id, collection_id)
-        if col is None:
-            return 0
-        doc_ids = {
-            d.document_id
-            for (t, cid, gid, _), d in self._documents.items()
-            if t == tenant_id
-            and cid == collection_id
-            and gid == col.active_generation_id
-            and d.acl.owner_id == owner_id
-        }
-        return await self._delete_doc_ids(tenant_id, collection_id, col.active_generation_id, doc_ids)
+        return await self._delete_matching(
+            tenant_id, collection_id, lambda d: d.acl.owner_id == owner_id
+        )
 
     async def update_document_acl(
         self, tenant_id: str, collection_id: str, document_id: str, acl: dict[str, Any]
     ) -> bool:
-        col = await self.get_collection(tenant_id, collection_id)
-        if col is None:
-            return False
-        doc = self._documents.get((tenant_id, collection_id, col.active_generation_id, document_id))
-        if doc is None:
-            return False
         parsed_acl = ACL.model_validate(acl)
-        doc.acl = parsed_acl
-        doc.updated_at = utc_now()
-        for (t, cid, gid, _), chunk in self._chunks.items():
-            if (
-                t == tenant_id
-                and cid == collection_id
-                and gid == col.active_generation_id
-                and chunk.document_id == document_id
-            ):
-                chunk.acl = parsed_acl
-        self._recompute_collection_state(tenant_id, collection_id)
+        gens = {
+            k[2]
+            for k, d in self._documents.items()
+            if k[0] == tenant_id and k[1] == collection_id and d.document_id == document_id
+        }
+        if not gens:
+            return False
+        for k, doc in self._documents.items():
+            if k[0] == tenant_id and k[1] == collection_id and doc.document_id == document_id:
+                doc.acl = parsed_acl.model_copy(deep=True)
+                doc.updated_at = utc_now()
+        for (t, cid, _gid, _), chunk in self._chunks.items():
+            if t == tenant_id and cid == collection_id and chunk.document_id == document_id:
+                chunk.acl = parsed_acl.model_copy(deep=True)
+        for gen_id in gens:
+            self._refresh_generation(tenant_id, collection_id, gen_id)
         return True
+
+    async def get_document_chunks(
+        self,
+        tenant_id: str,
+        collection_id: str,
+        document_id: str,
+        *,
+        generation_id: str | None = None,
+    ) -> list[ChunkRecord]:
+        col = self._collections.get((tenant_id, collection_id))
+        gen_id = generation_id or (col.active_generation_id if col else None)
+        if gen_id is None:
+            return []
+        out = [
+            c
+            for (t, cid, gid, _), c in self._chunks.items()
+            if t == tenant_id and cid == collection_id and gid == gen_id and c.document_id == document_id
+        ]
+        out.sort(key=lambda c: (not c.is_parent, c.position, c.chunk_id))
+        return [c.model_copy(deep=True) for c in out]
+
+    async def purge_generations(
+        self, tenant_id: str, collection_id: str, *, keep_retired: int = 1
+    ) -> int:
+        retired = sorted(
+            (
+                (order, g)
+                for order, ((t, cid, _), g) in enumerate(self._generations.items())
+                if t == tenant_id and cid == collection_id and g.status in ("retired", "failed")
+            ),
+            key=lambda item: (item[1].activated_at or item[1].created_at, item[0]),
+            reverse=True,
+        )
+        victims = {g.generation_id for _, g in retired[max(0, keep_retired) :]}
+        for store in (self._documents, self._chunks):
+            for k in [k for k in store if k[0] == tenant_id and k[1] == collection_id and k[2] in victims]:
+                del store[k]
+        for gid in victims:
+            self._generations.pop((tenant_id, collection_id, gid), None)
+        return len(victims)
 
     async def reset_collection(self, tenant_id: str, collection_id: str) -> None:
         doc_keys = [k for k in self._documents if k[0] == tenant_id and k[1] == collection_id]
@@ -333,7 +370,14 @@ class InMemoryStore:
         chunk_keys = [k for k in self._chunks if k[0] == tenant_id and k[1] == collection_id]
         for k in chunk_keys:
             del self._chunks[k]
-        if (tenant_id, collection_id) in self._collections:
+        col = self._collections.get((tenant_id, collection_id))
+        if col is not None:
+            for gen_key in [
+                gk
+                for gk in self._generations
+                if gk[0] == tenant_id and gk[1] == collection_id and gk[2] != col.active_generation_id
+            ]:
+                del self._generations[gen_key]
             self._recompute_collection_state(tenant_id, collection_id)
 
     def _eligible_chunks(

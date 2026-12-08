@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import ipaddress
 import socket
-from urllib.parse import urlparse
+from dataclasses import dataclass
+from urllib.parse import urlparse, urlunparse
+
+import httpx
 
 from anchor.core.errors import SSRFBlockedError
 
@@ -12,6 +15,10 @@ _BLOCKED_HOSTNAMES = {"localhost", "localhost.localdomain", "metadata.google.int
 
 
 def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        mapped = ip_obj.ipv4_mapped or ip_obj.sixtofour
+        if mapped is not None and _is_forbidden_ip(mapped):
+            return True
     return (
         ip_obj.is_private
         or ip_obj.is_loopback
@@ -19,7 +26,29 @@ def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
         or ip_obj.is_multicast
         or ip_obj.is_reserved
         or ip_obj.is_unspecified
+        or not ip_obj.is_global
     )
+
+
+def _resolve_public_ips(hostname: str, port: int) -> list[str]:
+    try:
+        infos = socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as exc:
+        raise SSRFBlockedError(f"Failed DNS resolution for {hostname}: {exc}") from exc
+    addrs: list[str] = []
+    for info in infos:
+        addr_str = str(info[4][0]).split("%")[0]
+        try:
+            ip_resolved = ipaddress.ip_address(addr_str)
+        except ValueError:
+            continue
+        if _is_forbidden_ip(ip_resolved):
+            raise SSRFBlockedError(f"Blocked resolved IP {addr_str} for host {hostname}")
+        if addr_str not in addrs:
+            addrs.append(addr_str)
+    if not addrs:
+        raise SSRFBlockedError(f"No usable public address for host {hostname}")
+    return addrs
 
 
 def validate_outbound_url(
@@ -59,17 +88,82 @@ def validate_outbound_url(
         return url
 
     if resolve_dns:
-        try:
-            infos = socket.getaddrinfo(hostname, parsed.port or (443 if parsed.scheme == "https" else 80))
-        except socket.gaierror as exc:
-            raise SSRFBlockedError(f"Failed DNS resolution for {hostname}: {exc}") from exc
-        for info in infos:
-            addr_str = info[4][0]
-            try:
-                ip_resolved = ipaddress.ip_address(addr_str.split("%")[0])
-            except ValueError:
-                continue
-            if _is_forbidden_ip(ip_resolved):
-                raise SSRFBlockedError(f"Blocked resolved IP {addr_str} for host {hostname}")
+        _resolve_public_ips(hostname, parsed.port or (443 if parsed.scheme == "https" else 80))
 
     return url
+
+
+@dataclass(frozen=True)
+class PinnedTarget:
+    """A validated outbound URL plus the public IP it must be fetched from (rebinding-safe)."""
+
+    url: str
+    hostname: str
+    pinned_ip: str | None
+
+
+def resolve_pinned_target(
+    url: str,
+    *,
+    allowed_domains: list[str] | None = None,
+    allow_http: bool = False,
+    resolve_dns: bool = True,
+) -> PinnedTarget:
+    """Validate ``url`` and pin it to one resolved public IP to defeat DNS rebinding."""
+    safe_url = validate_outbound_url(
+        url, allowed_domains=allowed_domains, allow_http=allow_http, resolve_dns=False
+    )
+    parsed = urlparse(safe_url)
+    hostname = (parsed.hostname or "").lower()
+    try:
+        ipaddress.ip_address(hostname)
+        return PinnedTarget(url=safe_url, hostname=hostname, pinned_ip=hostname)
+    except ValueError:
+        pass
+    if not resolve_dns:
+        return PinnedTarget(url=safe_url, hostname=hostname, pinned_ip=None)
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    return PinnedTarget(url=safe_url, hostname=hostname, pinned_ip=_resolve_public_ips(hostname, port)[0])
+
+
+async def fetch_pinned(
+    client: httpx.AsyncClient,
+    target: PinnedTarget,
+    *,
+    max_bytes: int,
+) -> httpx.Response:
+    """GET a pinned target without following redirects, streaming with a hard byte cap.
+
+    The TCP connection goes to the pre-validated IP while TLS SNI/certificate verification and the
+    Host header keep using the original hostname.
+    """
+    parsed = urlparse(target.url)
+    request_url = target.url
+    headers: dict[str, str] = {}
+    extensions: dict[str, object] = {}
+    if target.pinned_ip is not None and target.pinned_ip != target.hostname:
+        ip_host = f"[{target.pinned_ip}]" if ":" in target.pinned_ip else target.pinned_ip
+        netloc = ip_host if parsed.port is None else f"{ip_host}:{parsed.port}"
+        request_url = urlunparse(parsed._replace(netloc=netloc))
+        headers["Host"] = parsed.netloc
+        extensions["sni_hostname"] = target.hostname
+
+    request = client.build_request("GET", request_url, headers=headers, extensions=extensions)
+    response = await client.send(request, stream=True, follow_redirects=False)
+    try:
+        declared = response.headers.get("content-length")
+        if declared is not None and declared.isdigit() and int(declared) > max_bytes:
+            raise SSRFBlockedError(f"Response from {target.hostname} exceeds {max_bytes} bytes")
+        body = bytearray()
+        async for part in response.aiter_bytes():
+            body.extend(part)
+            if len(body) > max_bytes:
+                raise SSRFBlockedError(f"Response from {target.hostname} exceeds {max_bytes} bytes")
+    finally:
+        await response.aclose()
+    return httpx.Response(
+        status_code=response.status_code,
+        headers=response.headers,
+        content=bytes(body),
+        request=httpx.Request("GET", target.url),
+    )

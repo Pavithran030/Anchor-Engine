@@ -102,7 +102,8 @@ def test_api_health_auth_ingest_search_answer_and_admin_endpoints(tmp_path: Path
         assert len(audit.json()["events"]) >= 2
 
         # Metrics & Console UI served cleanly
-        m_resp = client.get("/metrics")
+        assert client.get("/metrics").status_code == 403
+        m_resp = client.get("/metrics", headers={"X-Admin-Key": "admin-secret-xyz"})
         assert m_resp.status_code == 200
         ui_resp = client.get("/")
         assert ui_resp.status_code == 200
