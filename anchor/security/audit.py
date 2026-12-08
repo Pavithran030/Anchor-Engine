@@ -1,0 +1,153 @@
+"""Immutable SQLite and in-memory audit loggers for Anchor governance."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+
+from anchor.core.models import AuditEvent
+
+
+class InMemoryAuditLogger:
+    """In-memory audit logger for unit tests and ephemeral runs."""
+
+    def __init__(self) -> None:
+        self._events: list[AuditEvent] = []
+
+    async def record(self, event: AuditEvent) -> None:
+        self._events.append(event)
+
+    async def query_events(
+        self,
+        *,
+        tenant_id: str | None = None,
+        collection_id: str | None = None,
+        limit: int = 100,
+    ) -> list[AuditEvent]:
+        items = list(reversed(self._events))
+        if tenant_id is not None:
+            items = [e for e in items if e.tenant_id == tenant_id]
+        if collection_id is not None:
+            items = [e for e in items if e.collection_id == collection_id]
+        return items[:limit]
+
+
+class SQLiteAuditLogger:
+    """Append-only SQLite WAL audit log for queries, ingestion, and admin actions."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self._conn: sqlite3.Connection | None = None
+        self._lock = asyncio.Lock()
+
+    async def initialize(self) -> None:
+        async with self._lock:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                    event_id TEXT PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    tenant_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    collection_id TEXT,
+                    trace_id TEXT,
+                    lane TEXT,
+                    provider_used TEXT,
+                    chunk_ids_json TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_audit_tenant_ts "
+                "ON audit_logs (tenant_id, timestamp DESC)"
+            )
+            self._conn.commit()
+
+    async def close(self) -> None:
+        async with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+    async def record(self, event: AuditEvent) -> None:
+        if self._conn is None:
+            await self.initialize()
+        assert self._conn is not None
+        async with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO audit_logs (
+                    event_id, timestamp, tenant_id, user_id, action,
+                    collection_id, trace_id, lane, provider_used,
+                    chunk_ids_json, outcome, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event.event_id,
+                    event.timestamp.isoformat(),
+                    event.tenant_id,
+                    event.user_id,
+                    event.action,
+                    event.collection_id,
+                    event.trace_id,
+                    event.lane,
+                    event.provider_used,
+                    json.dumps(event.chunk_ids),
+                    event.outcome,
+                    json.dumps(event.metadata),
+                ),
+            )
+            self._conn.commit()
+
+    async def query_events(
+        self,
+        *,
+        tenant_id: str | None = None,
+        collection_id: str | None = None,
+        limit: int = 100,
+    ) -> list[AuditEvent]:
+        if self._conn is None:
+            await self.initialize()
+        assert self._conn is not None
+        clauses: list[str] = []
+        params: list[object] = []
+        if tenant_id is not None:
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        if collection_id is not None:
+            clauses.append("collection_id = ?")
+            params.append(collection_id)
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(limit)
+        async with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM audit_logs {where_sql} ORDER BY timestamp DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [
+            AuditEvent(
+                event_id=row["event_id"],
+                timestamp=datetime.fromisoformat(row["timestamp"]),
+                tenant_id=row["tenant_id"],
+                user_id=row["user_id"],
+                action=row["action"],
+                collection_id=row["collection_id"],
+                trace_id=row["trace_id"],
+                lane=row["lane"],
+                provider_used=row["provider_used"],
+                chunk_ids=json.loads(row["chunk_ids_json"]),
+                outcome=row["outcome"],
+                metadata=json.loads(row["metadata_json"]),
+            )
+            for row in rows
+        ]

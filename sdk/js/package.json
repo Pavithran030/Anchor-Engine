@@ -1,0 +1,14 @@
+{
+  "name": "@anchor/sdk",
+  "version": "0.1.0",
+  "description": "Zero-dependency JavaScript/TypeScript client SDK for the Anchor RAG engine.",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./index.mjs",
+      "types": "./index.d.ts"
+    }
+  }
+}

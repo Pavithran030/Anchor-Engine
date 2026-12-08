@@ -1,0 +1,92 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "anchor-rag"
+version = "0.1.0"
+description = "Anchor: A standalone, drop-in, production-grade hybrid RAG engine with adaptive CRAG control, ACL-in-query security, and AutoTune."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+authors = [{ name = "Anchor Contributors" }]
+dependencies = [
+  "fastapi>=0.141.0",
+  "uvicorn>=0.34.0",
+  "pydantic>=2.10.0",
+  "pyyaml>=6.0.2",
+  "numpy>=2.0.0",
+  "scipy>=1.14.0",
+  "httpx>=0.28.0",
+  "pymupdf>=1.25.0",
+  "openpyxl>=3.1.5",
+  "python-pptx>=1.0.2",
+  "lxml>=5.3.0",
+  "defusedxml>=0.7.1",
+  "python-multipart>=0.0.20",
+  "typer>=0.15.0",
+  "mcp>=1.2.0",
+  "opentelemetry-api>=1.28.0",
+  "opentelemetry-sdk>=1.28.0",
+  "asyncer>=0.0.8",
+  "pyjwt>=2.9.0",
+  "python-dotenv>=1.0.1",
+]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2.0"]
+qdrant = ["qdrant-client>=1.12.0"]
+redis = ["redis>=5.2.0"]
+local-ml = ["sentence-transformers>=3.3.0", "onnxruntime>=1.20.0"]
+dev = [
+  "pytest>=8.3.0",
+  "pytest-asyncio>=0.25.0",
+  "pytest-cov>=6.0.0",
+  "hypothesis>=6.120.0",
+  "ruff>=0.9.0",
+]
+
+[project.scripts]
+anchor = "anchor.cli.main:app"
+
+[tool.fastapi]
+entrypoint = "anchor.api.app:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["anchor"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = ["-v", "--strict-markers", "--tb=short"]
+markers = [
+  "unit: fast unit tests",
+  "contract: adapter conformance suite",
+  "control_loop: CRAG state machine and fault injection tests",
+  "security: multi-tenant, ACL, injection, and cache leak tests",
+  "integration: API, SSE, MCP, CLI, and DB integration tests",
+  "e2e: full end-to-end workflows",
+  "performance: latency and scale benchmarks",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "FAST"]
+ignore = ["E501"]
+
+[tool.uv]
+default-groups = ["dev"]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.3.0",
+  "pytest-asyncio>=0.25.0",
+  "pytest-cov>=6.0.0",
+  "hypothesis>=6.120.0",
+  "ruff>=0.9.0",
+]

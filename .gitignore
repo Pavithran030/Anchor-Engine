@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.hypothesis/
+
+# Anchor local state
+.anchor_data/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+!.env.example
+
+# Benchmarks & generated artifacts
+results/
+.impeccable/
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
