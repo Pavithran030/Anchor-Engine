@@ -7,34 +7,59 @@ import zipfile
 from pathlib import Path
 
 import openpyxl
-import pymupdf
 import pytest
+from PIL import Image
 from pptx import Presentation
 
 from anchor.ingest.parsers import parse_document_content
 
 
+def _build_minimal_text_pdf(text: str) -> bytes:
+    """Create a valid minimal single-page PDF containing selectable text without AGPL libs."""
+    escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    stream_data = f"BT\n/F1 12 Tf\n72 720 Td\n({escaped}) Tj\nET\n".encode("latin-1")
+    objects = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+        f"4 0 obj\n<< /Length {len(stream_data)} >>\nstream\n".encode("ascii")
+        + stream_data
+        + b"endstream\nendobj\n",
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    ]
+    buf = io.BytesIO()
+    buf.write(b"%PDF-1.4\n")
+    offsets: list[int] = [0]
+    for obj in objects:
+        offsets.append(buf.tell())
+        buf.write(obj)
+    xref_pos = buf.tell()
+    buf.write(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        buf.write(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.write(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    return buf.getvalue()
+
+
 @pytest.mark.unit
 def test_pdf_three_tier_cascade_native_and_ocr_fallback() -> None:
-    # 1. Native PDF
-    doc_native = pymupdf.open()
-    page = doc_native.new_page()
-    page.insert_text((72, 72), "Anchor native PDF extraction test paragraph with clear text.")
-    native_bytes = doc_native.tobytes()
-    doc_native.close()
+    # 1. Native PDF parsed via permissive pypdf default
+    native_bytes = _build_minimal_text_pdf(
+        "Anchor native PDF extraction test paragraph with clear text."
+    )
 
     parsed_native = parse_document_content(native_bytes, filename="report.pdf")
     assert parsed_native.parser_tier_used == "native"
+    assert parsed_native.metadata.get("pdf_engine") == "pypdf"
     assert any("Anchor native PDF extraction" in seg.text for seg in parsed_native.segments)
     assert parsed_native.segments[0].page == 1
 
-    # 2. Image-only / blank text layer PDF triggers OCR tier fallback
-    doc_scanned = pymupdf.open()
-    scanned_page = doc_scanned.new_page()
-    # Draw a vector rectangle (simulating scanned image graphics with zero embedded text)
-    scanned_page.draw_rect(pymupdf.Rect(50, 50, 300, 120), color=(0, 0, 0), fill=(0.9, 0.9, 0.9))
-    scanned_bytes = doc_scanned.tobytes()
-    doc_scanned.close()
+    # 2. Image-only scanned PDF triggers OCR tier fallback via embedded image extraction
+    img_buf = io.BytesIO()
+    Image.new("RGB", (240, 120), (235, 235, 235)).save(img_buf, format="PDF")
+    scanned_bytes = img_buf.getvalue()
 
     ocr_calls: list[int] = []
 

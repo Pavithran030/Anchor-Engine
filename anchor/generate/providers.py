@@ -16,6 +16,9 @@ from anchor.core.models import DataPolicy
 
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
+DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-5"
+DEFAULT_OLLAMA_MODEL = "llama3.2"
 DEFAULT_PROVIDER_PREFERENCE: tuple[str, ...] = ("gemini", "groq", "openai", "anthropic", "ollama")
 
 
@@ -390,7 +393,7 @@ class AnthropicProvider:
         *,
         name: str = "anthropic",
         policy: DataPolicy = "trusted-cloud",
-        model: str = "claude-sonnet-4-20250514",
+        model: str = DEFAULT_ANTHROPIC_MODEL,
         base_url: str = "https://api.anthropic.com",
         api_key: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -473,11 +476,65 @@ class AnthropicProvider:
         max_tokens: int = 1024,
         timeout_s: float = 30.0,
     ) -> AsyncIterator[str]:
-        text = await self.generate(
-            messages, temperature=temperature, max_tokens=max_tokens, timeout_s=timeout_s
-        )
-        if text:
-            yield text
+        if not self.is_configured():
+            raise ProviderError(f"Provider {self._name} missing API key", provider_name=self._name)
+        system_msgs = [m["content"] for m in messages if m["role"] == "system"]
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "messages": [m for m in messages if m["role"] != "system"],
+            "stream": True,
+        }
+        if system_msgs:
+            payload["system"] = "\n\n".join(system_msgs)
+        headers = {
+            "x-api-key": self.api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        try:
+            async with (
+                httpx.AsyncClient(timeout=timeout_s, transport=self._transport) as client,
+                client.stream(
+                    "POST", f"{self.base_url}/v1/messages", headers=headers, json=payload
+                ) as resp,
+            ):
+                if resp.status_code >= 400:
+                    raise ProviderError(
+                        f"Provider {self._name} HTTP {resp.status_code}",
+                        provider_name=self._name,
+                        status_code=resp.status_code,
+                        retryable=_retryable_status(resp.status_code),
+                    )
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str:
+                        continue
+                    try:
+                        event = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if event.get("type") == "content_block_delta":
+                        delta = event.get("delta") or {}
+                        if delta.get("type") == "text_delta" and delta.get("text"):
+                            yield str(delta["text"])
+                    elif event.get("type") == "error":
+                        raise ProviderError(
+                            f"Provider {self._name} stream error", provider_name=self._name
+                        )
+        except httpx.TimeoutException as exc:
+            raise ProviderError(
+                f"Provider {self._name} timed out", provider_name=self._name, retryable=True
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise ProviderError(
+                f"Provider {self._name} transport error: {type(exc).__name__}",
+                provider_name=self._name,
+                retryable=True,
+            ) from exc
 
 
 class OllamaProvider:
@@ -679,7 +736,7 @@ def build_providers(specs: list[ProviderSpec]) -> list[Any]:
                 OpenAICompatibleProvider(
                     name=spec.name,
                     policy=spec.policy,
-                    model=spec.model,
+                    model=spec.model or os.environ.get("OPENAI_MODEL") or DEFAULT_OPENAI_MODEL,
                     base_url=spec.base_url or "https://api.openai.com/v1",
                     api_key=spec.api_key,
                     require_api_key=(spec.policy != "local"),
@@ -690,7 +747,7 @@ def build_providers(specs: list[ProviderSpec]) -> list[Any]:
                 AnthropicProvider(
                     name=spec.name,
                     policy=spec.policy,
-                    model=spec.model,
+                    model=spec.model or os.environ.get("ANTHROPIC_MODEL") or DEFAULT_ANTHROPIC_MODEL,
                     base_url=spec.base_url or "https://api.anthropic.com",
                     api_key=spec.api_key,
                 )
@@ -700,30 +757,44 @@ def build_providers(specs: list[ProviderSpec]) -> list[Any]:
                 OllamaProvider(
                     name=spec.name,
                     policy=spec.policy,
-                    model=spec.model,
+                    model=spec.model or os.environ.get("OLLAMA_MODEL") or DEFAULT_OLLAMA_MODEL,
                     base_url=spec.base_url,
                 )
             )
     return providers
 
 
+_VALID_POLICIES = {"local", "trusted-cloud", "public-free-tier"}
+
+
+def _env_policy(kind: str, default: DataPolicy) -> DataPolicy:
+    """Read ``<KIND>_DATA_POLICY`` (e.g. GEMINI_DATA_POLICY=public-free-tier) from the env."""
+    raw = os.environ.get(f"{kind.upper()}_DATA_POLICY", "").strip().lower()
+    if raw in _VALID_POLICIES:
+        return raw  # type: ignore[return-value]
+    return default
+
+
 def _try_build_env_provider(kind: str) -> Any | None:
     normalized = {"google": "gemini", "openai_compatible": "openai"}.get(kind, kind)
+    provider: Any
     if normalized == "gemini":
-        provider = GeminiProvider()
+        provider = GeminiProvider(policy=_env_policy("gemini", "trusted-cloud"))
         return provider if provider.is_configured() else None
     if normalized == "groq":
-        provider = GroqProvider()
+        provider = GroqProvider(policy=_env_policy("groq", "trusted-cloud"))
         return provider if provider.is_configured() else None
     if normalized == "openai":
         provider = OpenAICompatibleProvider(
-            model=os.environ.get("OPENAI_MODEL") or "gpt-4o-mini",
+            policy=_env_policy("openai", "trusted-cloud"),
+            model=os.environ.get("OPENAI_MODEL") or DEFAULT_OPENAI_MODEL,
             base_url=os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1",
         )
         return provider if provider.is_configured() else None
     if normalized == "anthropic":
         provider = AnthropicProvider(
-            model=os.environ.get("ANTHROPIC_MODEL") or "claude-sonnet-4-20250514",
+            policy=_env_policy("anthropic", "trusted-cloud"),
+            model=os.environ.get("ANTHROPIC_MODEL") or DEFAULT_ANTHROPIC_MODEL,
         )
         return provider if provider.is_configured() else None
     if normalized == "ollama":

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import ast
 import csv
+import importlib
+import importlib.util
 import io
 import json
+import logging
 import re
 import zipfile
 from collections.abc import Callable
@@ -14,12 +17,15 @@ from pathlib import Path
 from typing import Any
 
 import openpyxl
-import pymupdf
 from defusedxml import ElementTree as DefusedET
 from lxml import html as lxml_html
 from pptx import Presentation
+from pypdf import PdfReader, PdfWriter
 
 OCRCallable = Callable[[bytes, int], str]
+RenderPageCallable = Callable[[bytes, int, int], bytes]
+
+logger = logging.getLogger("anchor.ingest.parsers")
 
 
 @dataclass
@@ -63,15 +69,102 @@ def _format_markdown_table(rows: list[list[Any]]) -> str:
     return "\n".join([header, sep, *body])
 
 
-def parse_pdf_bytes(
+def _parse_pdf_pypdf(
     data: bytes,
     *,
-    cascade: list[str] | None = None,
-    ocr_dpi: int = 150,
-    ocr_fn: OCRCallable | None = None,
+    tiers: list[str],
+    ocr_dpi: int,
+    ocr_fn: OCRCallable | None,
+    render_page_fn: RenderPageCallable | None,
 ) -> ParsedDocument:
-    """Parse PDF bytes using the 3-tier cascade: native -> low_level -> local OCR."""
-    tiers = cascade or ["native", "low_level", "ocr"]
+    """Default permissive BSD-3-Clause PDF cascade via pypdf (Apache-2.0 compatible)."""
+    segments: list[ParsedSegment] = []
+    tiers_used: set[str] = set()
+    reader = PdfReader(io.BytesIO(data))
+
+    for page_idx, page in enumerate(reader.pages, start=1):
+        page_text = ""
+        page_tier = "native"
+
+        # Tier 1: fast native text extraction
+        if "native" in tiers:
+            candidate = (page.extract_text() or "").strip()
+            if len(candidate) >= 20 and _garbled_ratio(candidate) <= 0.15:
+                page_text = candidate
+                page_tier = "native"
+
+        # Tier 2: layout-mode extraction for multi-column / spaced PDFs
+        if not page_text and "low_level" in tiers:
+            try:
+                candidate_ll = (page.extract_text(extraction_mode="layout") or "").strip()
+            except Exception:
+                candidate_ll = (page.extract_text() or "").strip()
+            if len(candidate_ll) >= 20 and _garbled_ratio(candidate_ll) <= 0.25:
+                page_text = candidate_ll
+                page_tier = "low_level"
+
+        # Tier 3: OCR via embedded PDF page images, custom page renderer, or single-page bytes
+        if not page_text and "ocr" in tiers and ocr_fn is not None:
+            ocr_chunks: list[str] = []
+            try:
+                images = list(getattr(page, "images", []) or [])
+            except Exception:
+                images = []
+            for img in images[:4]:
+                raw_img = getattr(img, "data", b"")
+                if raw_img:
+                    txt = ocr_fn(raw_img, page_idx).strip()
+                    if txt:
+                        ocr_chunks.append(txt)
+            if not ocr_chunks:
+                if render_page_fn is not None:
+                    rendered = render_page_fn(data, page_idx, ocr_dpi)
+                    txt = ocr_fn(rendered, page_idx).strip() if rendered else ""
+                else:
+                    single_buf = io.BytesIO()
+                    writer = PdfWriter()
+                    writer.add_page(page)
+                    writer.write(single_buf)
+                    txt = ocr_fn(single_buf.getvalue(), page_idx).strip()
+                if txt:
+                    ocr_chunks.append(txt)
+            if ocr_chunks:
+                page_text = "\n\n".join(ocr_chunks)
+                page_tier = "ocr"
+
+        if page_text:
+            tiers_used.add(page_tier)
+            segments.append(
+                ParsedSegment(
+                    text=page_text,
+                    page=page_idx,
+                    section_path=f"Page {page_idx}",
+                    is_table=False,
+                )
+            )
+
+    summary_tier = (
+        "ocr"
+        if "ocr" in tiers_used
+        else ("low_level" if "low_level" in tiers_used else "native")
+    )
+    return ParsedDocument(
+        segments=segments,
+        mime_type="application/pdf",
+        parser_tier_used=summary_tier,
+        metadata={"tiers_used": sorted(tiers_used), "pdf_engine": "pypdf"},
+    )
+
+
+def _parse_pdf_pymupdf(
+    data: bytes,
+    *,
+    tiers: list[str],
+    ocr_dpi: int,
+    ocr_fn: OCRCallable | None,
+) -> ParsedDocument:
+    """Optional AGPL-3.0 / commercial PyMuPDF PDF cascade when explicitly opted in."""
+    pymupdf = importlib.import_module("pymupdf")
     segments: list[ParsedSegment] = []
     tiers_used: set[str] = set()
     doc = pymupdf.open(stream=data, filetype="pdf")
@@ -80,14 +173,12 @@ def parse_pdf_bytes(
             page_text = ""
             page_tier = "native"
 
-            # Tier 1: native fast text extraction
             if "native" in tiers:
                 candidate = page.get_text("text").strip()
                 if len(candidate) >= 20 and _garbled_ratio(candidate) <= 0.15:
                     page_text = candidate
                     page_tier = "native"
 
-            # Tier 2: low-level block/span extraction for odd font encodings/layouts
             if not page_text and "low_level" in tiers:
                 blocks = page.get_text("blocks")
                 block_texts = [
@@ -100,7 +191,6 @@ def parse_pdf_bytes(
                     page_text = candidate_ll
                     page_tier = "low_level"
 
-            # Tier 3: OCR on rendered page image
             if not page_text and "ocr" in tiers:
                 pix = page.get_pixmap(dpi=ocr_dpi)
                 img_bytes = pix.tobytes("png")
@@ -110,7 +200,6 @@ def parse_pdf_bytes(
                         page_text = ocr_text
                         page_tier = "ocr"
 
-            # Extract intact tables when PyMuPDF finds them
             if hasattr(page, "find_tables"):
                 try:
                     found_tables = page.find_tables()
@@ -126,7 +215,7 @@ def parse_pdf_bytes(
                                 )
                             )
                 except Exception:
-                    pass
+                    logger.debug("PDF table extraction failed on a page; continuing", exc_info=True)
 
             if page_text:
                 tiers_used.add(page_tier)
@@ -150,7 +239,37 @@ def parse_pdf_bytes(
         segments=segments,
         mime_type="application/pdf",
         parser_tier_used=summary_tier,
-        metadata={"tiers_used": sorted(tiers_used)},
+        metadata={"tiers_used": sorted(tiers_used), "pdf_engine": "pymupdf"},
+    )
+
+
+def parse_pdf_bytes(
+    data: bytes,
+    *,
+    cascade: list[str] | None = None,
+    ocr_dpi: int = 150,
+    ocr_fn: OCRCallable | None = None,
+    pdf_engine: str = "pypdf",
+    render_page_fn: RenderPageCallable | None = None,
+) -> ParsedDocument:
+    """Parse PDF bytes using permissive pypdf (default) or optional pymupdf engine."""
+    tiers = cascade or ["native", "low_level", "ocr"]
+    if pdf_engine == "pymupdf":
+        try:
+            return _parse_pdf_pymupdf(data, tiers=tiers, ocr_dpi=ocr_dpi, ocr_fn=ocr_fn)
+        except ImportError as exc:
+            raise ImportError(
+                "pdf_engine='pymupdf' requires optional extra 'anchor-rag[pdf-agpl]' "
+                "(AGPL-3.0 / commercial license)."
+            ) from exc
+    if pdf_engine == "auto" and importlib.util.find_spec("pymupdf") is not None:
+        return _parse_pdf_pymupdf(data, tiers=tiers, ocr_dpi=ocr_dpi, ocr_fn=ocr_fn)
+    return _parse_pdf_pypdf(
+        data,
+        tiers=tiers,
+        ocr_dpi=ocr_dpi,
+        ocr_fn=ocr_fn,
+        render_page_fn=render_page_fn,
     )
 
 
@@ -298,6 +417,38 @@ def parse_python_code(text: str, filename: str) -> ParsedDocument:
     return ParsedDocument(segments=segments, mime_type="text/x-python", parser_tier_used="code_ast")
 
 
+MAX_ZIP_ENTRIES = 10_000
+MAX_ZIP_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+MAX_ZIP_COMPRESSION_RATIO = 200
+
+
+def ensure_safe_zip_container(data: bytes) -> None:
+    """Reject Office containers that look like zip bombs before any parser inflates them.
+
+    Declared uncompressed sizes are trustworthy upper bounds because ``zipfile`` refuses to
+    inflate more bytes than an entry declares (and verifies CRCs).
+    """
+    from anchor.core.errors import IngestionError
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            infos = zf.infolist()
+    except zipfile.BadZipFile as exc:
+        raise IngestionError("Malformed Office document (invalid zip container)") from exc
+    if len(infos) > MAX_ZIP_ENTRIES:
+        raise IngestionError(f"Office document has too many entries ({len(infos)})")
+    total = sum(max(0, i.file_size) for i in infos)
+    if total > MAX_ZIP_UNCOMPRESSED_BYTES:
+        raise IngestionError(f"Office document inflates to {total} bytes, over the safety limit")
+    for info in infos:
+        if (
+            info.file_size > 1024 * 1024
+            and info.compress_size > 0
+            and info.file_size / info.compress_size > MAX_ZIP_COMPRESSION_RATIO
+        ):
+            raise IngestionError("Office document entry has a suspicious compression ratio")
+
+
 def parse_docx_bytes(data: bytes) -> ParsedDocument:
     """Parse DOCX XML safely via defusedxml without external dependencies."""
     segments: list[ParsedSegment] = []
@@ -413,6 +564,7 @@ def parse_document_content(
     pdf_cascade: list[str] | None = None,
     ocr_dpi: int = 150,
     ocr_fn: OCRCallable | None = None,
+    pdf_engine: str = "pypdf",
 ) -> ParsedDocument:
     """Dispatch document content to the appropriate format parser."""
     ext = Path(filename).suffix.lower()
@@ -420,18 +572,27 @@ def parse_document_content(
 
     if ext == ".pdf" or mtype == "application/pdf":
         raw = content.encode("utf-8") if isinstance(content, str) else content
-        return parse_pdf_bytes(raw, cascade=pdf_cascade, ocr_dpi=ocr_dpi, ocr_fn=ocr_fn)
+        return parse_pdf_bytes(
+            raw,
+            cascade=pdf_cascade,
+            ocr_dpi=ocr_dpi,
+            ocr_fn=ocr_fn,
+            pdf_engine=pdf_engine,
+        )
 
     if ext == ".docx" or "wordprocessingml" in mtype:
         raw = content.encode("utf-8") if isinstance(content, str) else content
+        ensure_safe_zip_container(raw)
         return parse_docx_bytes(raw)
 
     if ext == ".pptx" or "presentationml" in mtype:
         raw = content.encode("utf-8") if isinstance(content, str) else content
+        ensure_safe_zip_container(raw)
         return parse_pptx_bytes(raw)
 
     if ext == ".xlsx" or "spreadsheetml" in mtype:
         raw = content.encode("utf-8") if isinstance(content, str) else content
+        ensure_safe_zip_container(raw)
         return parse_xlsx_bytes(raw)
 
     text = content.decode("utf-8", errors="replace") if isinstance(content, bytes) else content

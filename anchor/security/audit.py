@@ -3,19 +3,36 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import sqlite3
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
 from anchor.core.models import AuditEvent
 
 
-class InMemoryAuditLogger:
-    """In-memory audit logger for unit tests and ephemeral runs."""
+def pseudonymize_user_id(tenant_id: str, user_id: str) -> str:
+    """Stable, non-reversible pseudonym used when a data subject's identity must be erased."""
+    digest = hashlib.sha256(f"{tenant_id}|{user_id}".encode()).hexdigest()[:16]
+    return f"erased:{digest}"
 
-    def __init__(self) -> None:
-        self._events: list[AuditEvent] = []
+
+class InMemoryAuditLogger:
+    """Bounded in-memory audit logger for unit tests and ephemeral runs."""
+
+    def __init__(self, *, max_events: int = 50_000) -> None:
+        self._events: deque[AuditEvent] = deque(maxlen=max_events)
+
+    async def pseudonymize_user(self, tenant_id: str, user_id: str) -> int:
+        alias = pseudonymize_user_id(tenant_id, user_id)
+        count = 0
+        for event in self._events:
+            if event.tenant_id == tenant_id and event.user_id == user_id:
+                event.user_id = alias
+                count += 1
+        return count
 
     async def record(self, event: AuditEvent) -> None:
         self._events.append(event)
@@ -83,31 +100,55 @@ class SQLiteAuditLogger:
         if self._conn is None:
             await self.initialize()
         assert self._conn is not None
+        conn = self._conn
         async with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO audit_logs (
-                    event_id, timestamp, tenant_id, user_id, action,
-                    collection_id, trace_id, lane, provider_used,
-                    chunk_ids_json, outcome, metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    event.event_id,
-                    event.timestamp.isoformat(),
-                    event.tenant_id,
-                    event.user_id,
-                    event.action,
-                    event.collection_id,
-                    event.trace_id,
-                    event.lane,
-                    event.provider_used,
-                    json.dumps(event.chunk_ids),
-                    event.outcome,
-                    json.dumps(event.metadata),
-                ),
+            await asyncio.to_thread(self._insert_sync, conn, event)
+
+    @staticmethod
+    def _insert_sync(conn: sqlite3.Connection, event: AuditEvent) -> None:
+        conn.execute(
+            """
+            INSERT INTO audit_logs (
+                event_id, timestamp, tenant_id, user_id, action,
+                collection_id, trace_id, lane, provider_used,
+                chunk_ids_json, outcome, metadata_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event.event_id,
+                event.timestamp.isoformat(),
+                event.tenant_id,
+                event.user_id,
+                event.action,
+                event.collection_id,
+                event.trace_id,
+                event.lane,
+                event.provider_used,
+                json.dumps(event.chunk_ids),
+                event.outcome,
+                json.dumps(event.metadata),
+            ),
+        )
+        conn.commit()
+
+    async def pseudonymize_user(self, tenant_id: str, user_id: str) -> int:
+        """Replace a data subject's user id with a stable pseudonym (right to erasure)."""
+        if self._conn is None:
+            await self.initialize()
+        assert self._conn is not None
+        conn = self._conn
+        alias = pseudonymize_user_id(tenant_id, user_id)
+
+        def _u() -> int:
+            cur = conn.execute(
+                "UPDATE audit_logs SET user_id = ? WHERE tenant_id = ? AND user_id = ?",
+                (alias, tenant_id, user_id),
             )
-            self._conn.commit()
+            conn.commit()
+            return int(cur.rowcount)
+
+        async with self._lock:
+            return await asyncio.to_thread(_u)
 
     async def query_events(
         self,

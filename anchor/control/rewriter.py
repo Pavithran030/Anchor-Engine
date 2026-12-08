@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import re
 
 from anchor.control.grader import extract_json_object
 from anchor.core.models import DataPolicy
 from anchor.generate.cascade import ProviderCascade
+
+logger = logging.getLogger("anchor.control.rewriter")
 
 _FILLER_RE = re.compile(
     r"^(?:hey|hi|please|could\s+you|can\s+you|tell\s+me|explain|i\s+want\s+to\s+know)\s+",
@@ -67,5 +70,5 @@ class QueryRewriter:
             if rewritten:
                 return rewritten, 1
         except Exception:
-            pass
+            logger.debug("LLM query rewrite failed; using deterministic rewrite", exc_info=True)
         return self.deterministic_rewrite(original_query, attempt), 0
