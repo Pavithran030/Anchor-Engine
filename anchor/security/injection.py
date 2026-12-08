@@ -38,9 +38,9 @@ def scan_prompt_injection(text: str) -> list[InjectionFinding]:
     if _SPECIAL_TOKENS_RE.search(text):
         findings.append(InjectionFinding(rule="special_control_tokens", snippet="<special-token>"))
     for rule, pattern in _INJECTION_PATTERNS:
-        match = pattern.search(text)
-        if match:
-            findings.append(InjectionFinding(rule=rule, snippet=match.group(0)[:80]))
+        found = pattern.search(text)
+        if found:
+            findings.append(InjectionFinding(rule=rule, snippet=found.group(0)[:80]))
     return findings
 
 

@@ -12,6 +12,7 @@ from anchor.core.errors import ProviderError
 from anchor.core.interfaces import LLMProvider
 from anchor.core.models import Citation, DataPolicy
 from anchor.generate.sanitizer import (
+    StreamingOutputGuard,
     StreamingThinkSanitizer,
     sanitize_output_text,
     strip_reasoning_tags,
@@ -52,6 +53,7 @@ class CascadeResult:
     extractive_fallback: bool = False
     llm_calls: int = 0
     errors: list[str] = field(default_factory=list)
+    truncated: bool = False
 
 
 def build_extractive_fallback(citations: list[Citation]) -> str:
@@ -232,6 +234,7 @@ class ProviderCascade:
                 break
             breaker = self._breakers.setdefault(provider.name, CircuitBreaker())
             sanitizer = StreamingThinkSanitizer()
+            guard = StreamingOutputGuard()
             emitted_any = False
             collected: list[str] = []
             try:
@@ -241,16 +244,23 @@ class ProviderCascade:
                     max_tokens=max_tokens,
                     timeout_s=min(self.config.timeout_s, remaining),
                 ):
+                    if time.monotonic() > deadline:
+                        raise ProviderError(
+                            f"{provider.name} exceeded total generation budget",
+                            provider_name=provider.name,
+                        )
                     visible = (
                         sanitizer.feed(raw_tok)
                         if self.config.strip_reasoning_tags
                         else raw_tok
                     )
-                    if visible:
+                    safe = guard.feed(visible)
+                    if safe:
                         emitted_any = True
-                        collected.append(visible)
-                        yield visible, None
+                        collected.append(safe)
+                        yield safe, None
                 tail = sanitizer.flush() if self.config.strip_reasoning_tags else ""
+                tail = guard.feed(tail) + guard.flush()
                 if tail:
                     emitted_any = True
                     collected.append(tail)
@@ -267,9 +277,13 @@ class ProviderCascade:
                 return
             except Exception as exc:
                 breaker.record_failure()
-                errors.append(f"{provider.name}:{exc}")
+                errors.append(f"{provider.name}:{type(exc).__name__}")
                 if emitted_any:
                     # Stream started before disconnecting: close cleanly without duplicating
+                    tail = guard.flush()
+                    if tail:
+                        collected.append(tail)
+                        yield tail, None
                     yield "", CascadeResult(
                         text="".join(collected).strip(),
                         provider_used=provider.name,
@@ -277,6 +291,7 @@ class ProviderCascade:
                         extractive_fallback=False,
                         llm_calls=1,
                         errors=errors,
+                        truncated=True,
                     )
                     return
 

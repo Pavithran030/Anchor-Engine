@@ -41,7 +41,7 @@ def build_cache_scope_key(
 
 
 class InMemoryCacheBackend:
-    """In-memory LRU + TTL CacheBackend implementation."""
+    """In-memory LRU + TTL CacheBackend with global and per-tenant capacity limits."""
 
     def __init__(self) -> None:
         self._entries: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
@@ -65,7 +65,7 @@ class InMemoryCacheBackend:
         if entry is None:
             return None
         self._entries.move_to_end(key)
-        return entry["payload"]
+        return entry["payload"]  # type: ignore[no-any-return]
 
     async def list_scope_entries(self, scope_key: str) -> list[dict[str, Any]]:
         self._evict_expired()
@@ -85,16 +85,23 @@ class InMemoryCacheBackend:
         payload: dict[str, Any],
         ttl_s: int,
         max_entries: int,
+        tenant_id: str = "",
+        max_entries_per_tenant: int | None = None,
     ) -> None:
         self._evict_expired()
         key = (scope_key, normalized_query)
         self._entries[key] = {
             "collection_key": collection_key,
+            "tenant_id": tenant_id,
             "embedding": embedding,
             "payload": payload,
             "expires_at": time.time() + ttl_s,
         }
         self._entries.move_to_end(key)
+        if max_entries_per_tenant is not None:
+            tenant_keys = [k for k, v in self._entries.items() if v.get("tenant_id") == tenant_id]
+            for k in tenant_keys[: max(0, len(tenant_keys) - max_entries_per_tenant)]:
+                del self._entries[k]
         while len(self._entries) > max_entries:
             self._entries.popitem(last=False)
 
@@ -115,7 +122,10 @@ class InMemoryCacheBackend:
 
 
 class EmbeddedCacheBackend:
-    """Persistent SQLite WAL cache backend with LRU + TTL eviction and zero pickle."""
+    """Persistent SQLite WAL cache backend (LRU + TTL, per-tenant caps, zero pickle).
+
+    Database work runs in a worker thread so cache lookups never block the event loop.
+    """
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
@@ -123,12 +133,16 @@ class EmbeddedCacheBackend:
         self._lock = asyncio.Lock()
 
     async def initialize(self) -> None:
-        async with self._lock:
+        if self._conn is not None:
+            return
+
+        def _init() -> sqlite3.Connection:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-            self._conn.row_factory = sqlite3.Row
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute(
+            conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=30.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS semantic_cache (
                     scope_key TEXT NOT NULL,
@@ -142,13 +156,22 @@ class EmbeddedCacheBackend:
                 )
                 """
             )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_cache_col ON semantic_cache (collection_key)"
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(semantic_cache)")}
+            if "tenant_id" not in cols:
+                conn.execute("ALTER TABLE semantic_cache ADD COLUMN tenant_id TEXT NOT NULL DEFAULT ''")
+                # last_accessed used to hold monotonic_ns values that do not survive a reboot.
+                conn.execute("UPDATE semantic_cache SET last_accessed = 0")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_cache_col ON semantic_cache (collection_key)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_cache_lru ON semantic_cache (last_accessed ASC)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_cache_tenant ON semantic_cache (tenant_id, last_accessed ASC)"
             )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_cache_lru ON semantic_cache (last_accessed ASC)"
-            )
-            self._conn.commit()
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_cache_exp ON semantic_cache (expires_at)")
+            conn.commit()
+            return conn
+
+        async with self._lock:
+            self._conn = await asyncio.to_thread(_init)
 
     async def close(self) -> None:
         async with self._lock:
@@ -156,16 +179,26 @@ class EmbeddedCacheBackend:
                 self._conn.close()
                 self._conn = None
 
-    def _require_conn(self) -> sqlite3.Connection:
+    async def _run(self, fn: Any) -> Any:
         if self._conn is None:
             raise RuntimeError("EmbeddedCacheBackend must be initialized before use")
-        return self._conn
+        conn = self._conn
+        async with self._lock:
+
+            def _go() -> Any:
+                try:
+                    out = fn(conn)
+                    conn.commit()
+                    return out
+                except BaseException:
+                    conn.rollback()
+                    raise
+
+            return await asyncio.to_thread(_go)
 
     async def get_exact(self, scope_key: str, normalized_query: str) -> dict[str, Any] | None:
-        conn = self._require_conn()
-        now = time.time()
-        async with self._lock:
-            conn.execute("DELETE FROM semantic_cache WHERE expires_at <= ?", (now,))
+        def _q(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            now = time.time()
             row = conn.execute(
                 """
                 SELECT payload_json FROM semantic_cache
@@ -174,32 +207,28 @@ class EmbeddedCacheBackend:
                 (scope_key, normalized_query, now),
             ).fetchone()
             if row is None:
-                conn.commit()
                 return None
             conn.execute(
-                """
-                UPDATE semantic_cache SET last_accessed = ?
-                WHERE scope_key = ? AND normalized_query = ?
-                """,
-                (time.monotonic_ns(), scope_key, normalized_query),
+                "UPDATE semantic_cache SET last_accessed = ? WHERE scope_key = ? AND normalized_query = ?",
+                (now, scope_key, normalized_query),
             )
-            conn.commit()
-            return json.loads(row["payload_json"])
+            return json.loads(row["payload_json"])  # type: ignore[no-any-return]
+
+        return await self._run(_q)  # type: ignore[no-any-return]
 
     async def list_scope_entries(self, scope_key: str) -> list[dict[str, Any]]:
-        conn = self._require_conn()
-        now = time.time()
-        async with self._lock:
-            rows = conn.execute(
+        def _q(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+            return conn.execute(
                 """
                 SELECT normalized_query, embedding_blob, payload_json
                 FROM semantic_cache
                 WHERE scope_key = ? AND expires_at > ?
                 """,
-                (scope_key, now),
+                (scope_key, time.time()),
             ).fetchall()
+
         out: list[dict[str, Any]] = []
-        for row in rows:
+        for row in await self._run(_q):
             arr = unpack_embedding(row["embedding_blob"])
             out.append(
                 {
@@ -220,74 +249,78 @@ class EmbeddedCacheBackend:
         payload: dict[str, Any],
         ttl_s: int,
         max_entries: int,
+        tenant_id: str = "",
+        max_entries_per_tenant: int | None = None,
     ) -> None:
-        conn = self._require_conn()
-        now_wall = time.time()
-        now_mono = time.monotonic_ns()
         blob = pack_embedding(embedding)
-        async with self._lock:
-            conn.execute("DELETE FROM semantic_cache WHERE expires_at <= ?", (now_wall,))
+        payload_json = json.dumps(payload)
+
+        def _p(conn: sqlite3.Connection) -> None:
+            now = time.time()
+            conn.execute("DELETE FROM semantic_cache WHERE expires_at <= ?", (now,))
             conn.execute(
                 """
                 INSERT INTO semantic_cache (
-                    scope_key, normalized_query, collection_key,
+                    scope_key, normalized_query, collection_key, tenant_id,
                     embedding_blob, payload_json, expires_at, last_accessed
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(scope_key, normalized_query) DO UPDATE SET
                     collection_key=excluded.collection_key,
+                    tenant_id=excluded.tenant_id,
                     embedding_blob=excluded.embedding_blob,
                     payload_json=excluded.payload_json,
                     expires_at=excluded.expires_at,
                     last_accessed=excluded.last_accessed
                 """,
-                (
-                    scope_key,
-                    normalized_query,
-                    collection_key,
-                    blob,
-                    json.dumps(payload),
-                    now_wall + ttl_s,
-                    now_mono,
-                ),
+                (scope_key, normalized_query, collection_key, tenant_id, blob, payload_json, now + ttl_s, now),
             )
-            count_row = conn.execute("SELECT COUNT(*) AS cnt FROM semantic_cache").fetchone()
-            total = int(count_row["cnt"]) if count_row else 0
+            if max_entries_per_tenant is not None:
+                t_count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM semantic_cache WHERE tenant_id = ?", (tenant_id,)
+                    ).fetchone()[0]
+                )
+                if t_count > max_entries_per_tenant:
+                    conn.execute(
+                        """
+                        DELETE FROM semantic_cache WHERE rowid IN (
+                            SELECT rowid FROM semantic_cache WHERE tenant_id = ?
+                            ORDER BY last_accessed ASC LIMIT ?
+                        )
+                        """,
+                        (tenant_id, t_count - max_entries_per_tenant),
+                    )
+            total = int(conn.execute("SELECT COUNT(*) FROM semantic_cache").fetchone()[0])
             if total > max_entries:
-                excess = total - max_entries
                 conn.execute(
                     """
-                    DELETE FROM semantic_cache
-                    WHERE rowid IN (
+                    DELETE FROM semantic_cache WHERE rowid IN (
                         SELECT rowid FROM semantic_cache ORDER BY last_accessed ASC LIMIT ?
                     )
                     """,
-                    (excess,),
+                    (total - max_entries,),
                 )
-            conn.commit()
+
+        await self._run(_p)
 
     async def invalidate_collection(self, collection_key: str) -> int:
-        conn = self._require_conn()
-        async with self._lock:
-            cur = conn.execute(
+        return await self._run(  # type: ignore[no-any-return]
+            lambda conn: conn.execute(
                 "DELETE FROM semantic_cache WHERE collection_key = ?", (collection_key,)
-            )
-            conn.commit()
-            return cur.rowcount
+            ).rowcount
+        )
 
     async def flush_all(self) -> int:
-        conn = self._require_conn()
-        async with self._lock:
-            cur = conn.execute("DELETE FROM semantic_cache")
-            conn.commit()
-            return cur.rowcount
+        return await self._run(  # type: ignore[no-any-return]
+            lambda conn: conn.execute("DELETE FROM semantic_cache").rowcount
+        )
 
     async def stats(self) -> dict[str, Any]:
-        conn = self._require_conn()
-        now = time.time()
-        async with self._lock:
-            row = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM semantic_cache WHERE expires_at > ?", (now,)
+        row = await self._run(
+            lambda conn: conn.execute(
+                "SELECT COUNT(*) AS cnt FROM semantic_cache WHERE expires_at > ?", (time.time(),)
             ).fetchone()
+        )
         return {"entries": int(row["cnt"]) if row else 0, "backend": "embedded_sqlite"}
 
 
@@ -303,8 +336,10 @@ class SemanticCache:
         max_entries: int = 500,
         ttl_s: int = 86400,
         scope: list[str] | None = None,
+        max_entries_per_tenant: int | None = None,
     ) -> None:
         self.backend: CacheBackend = backend or InMemoryCacheBackend()
+        self.max_entries_per_tenant = max_entries_per_tenant
         self.enabled = enabled
         self.threshold = threshold
         self.max_entries = max_entries
@@ -392,6 +427,8 @@ class SemanticCache:
             payload=payload,
             ttl_s=self.ttl_s,
             max_entries=self.max_entries,
+            tenant_id=principal.tenant_id,
+            max_entries_per_tenant=self.max_entries_per_tenant,
         )
         return True
 

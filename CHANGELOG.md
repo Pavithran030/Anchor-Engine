@@ -1,8 +1,46 @@
 # Changelog
 
-## 0.1.0 (2026-12-08)
+## 0.1.0 (unreleased)
 
-- Initial release of `anchor-engine` on branch `rag-pack` as an installable Apache-2.0 Python package (`pip install anchor-engine`).
+First public release, published on PyPI as **`anchor-rag`** (the name `anchor-engine` belongs to an unrelated project). The import package and CLI are still `anchor`.
+
+### Security hardening
+- Authentication fails closed. Anonymous header-trusted mode is a loopback-only development convenience, disabled whenever API keys or a JWT secret exist, and never grants admin. JWTs need `exp`/`sub` and a secret of at least 32 bytes.
+- Object-level authorization: documents are owned by their ingester. Overwrite, re-permission, and delete require ownership or tenant admin. Collection settings, rollbacks, sources, job retries, metrics, and AutoTune are admin-only. `/metrics` requires the admin key.
+- Source connectors are admin-only and governed by `security.sources` (allowed types, filesystem roots, SQL DSN allow-list, web domains). The push connector can no longer write into other tenants.
+- MCP tools no longer accept tenant/user/roles arguments. stdio binds an identity at launch; streamable-http verifies bearer tokens.
+- Eval runs are tenant-scoped, and eval items can no longer impersonate users or roles.
+- SSRF: DNS-pinned fetches (rebinding-safe), IPv4-mapped/CGNAT/non-global blocking, response size caps.
+- Ingestion: size limit enforced before parsing, zip-bomb screening for Office files, ACL-aware idempotency (tightening permissions on re-ingest now takes effect), no stale chunks when a document shrinks.
+- Generation: strict verification buffers streamed answers (no unverified text leaks), unverified answers are never cached, and markdown-image / secret-URL exfiltration is stripped from buffered and streamed output.
+- Semantic cache scope must include tenant and ACL. Per-tenant cache capacity limits.
+- Per-credential rate limiting and pure-ASGI security headers (CSP, COOP/CORP, HSTS on HTTPS).
+
+### Privacy
+- Erasure and ACL updates apply to every index generation, so rollbacks cannot resurrect erased or re-permissioned data.
+- `erase_owner_data` pseudonymizes the data subject in the audit log. New `anchor erase`, `anchor purge-generations`, and `POST /v1/admin/erase`.
+- Optional `<PROVIDER>_DATA_POLICY` tags for free API tiers.
+
+### Backends
+- `PostgresPgvectorStore` completed: documents, generations, settings, rollback, purge, metadata filters, connection pooling, and pgvector HNSW with a `real[]` fallback.
+- `QdrantStore` rebuilt on SQLite (records + BM25) with Qdrant as the dense index; all Store operations supported.
+- `store.backend` / `cache.backend` are honoured (no silent fallback to SQLite). Redis cache is bounded and uses SCAN.
+- Persistent source registry, targeted job claiming, and recovery of stalled jobs.
+
+### Performance
+- Embedded store: SQLite I/O off the event loop, WAL reader pool, rowid-linked FTS maintenance, cached normalized vector matrix per generation, O(1) generation fingerprinting. On 3,000 documents ingest went from 110 s to 2.3 s and dense search from 144 ms to 18 ms.
+- Connectors, cache, and audit I/O moved off the event loop. Removed the unused `scipy` dependency.
+
+### Other
+- Real Anthropic streaming. Per-provider default models (an unset model no longer falls back to `gpt-4o-mini`).
+- Follow-up questions are condensed with the previous turn for retrieval.
+- The `anchor.api.app` import no longer builds an engine as a side effect.
+- Strict mypy, extended ruff rules (security + async), CI workflow, and regression tests for every fix.
+
+
+## 0.1.0-pre (2026-12-08, internal)
+
+- Initial release of `anchor-rag` on branch `rag-pack` as an installable Apache-2.0 Python package (`pip install anchor-rag`).
 - **Storage & Security:** SQLite WAL + FTS5 hybrid store (`EmbeddedStore`, zero `pickle`), immutable index generations & atomic rollback, mandatory tenant partitioning, ACL-in-query filtering, scoped semantic cache, PII detection/redaction, prompt-injection scanning, SSRF protection, constant-time admin key & JWT auth, SQLite audit log.
 - **Ingestion & Parsing:** Replaced core AGPL `pymupdf` dependency with permissive `pypdf` (`BSD-3-Clause`) for the default 3-tier PDF cascade (keeping `[pdf-agpl]` opt-in), plus DOCX, PPTX, XLSX, HTML, Markdown, CSV, JSON/JSONL, Python AST, and `LocalFilesystemConnector`, `GitRepoConnector`, `SQLTableConnector`, ethical `robots.txt`-aware `WebCrawlerConnector`, and `PushApiConnector`.
 - **CRAG Control & Generation:** Adaptive routing (`no_retrieval`, `simple`, `complex`, opt-in `agentic`), RRF fusion (`k=60`), calibrated reranking, confidence-gated batched grading, bounded rewrites, auto `.env` provider discovery (`GeminiProvider`, `GroqProvider`, `OpenAICompatibleProvider`, `AnthropicProvider`, `OllamaProvider`), data-policy tags, claim verification, and verbatim extractive fallback.

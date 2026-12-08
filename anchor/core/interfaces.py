@@ -67,7 +67,7 @@ class LLMProvider(Protocol):
         timeout_s: float = 30.0,
     ) -> str: ...
 
-    async def stream(
+    def stream(
         self,
         messages: list[dict[str, str]],
         *,
@@ -134,6 +134,19 @@ class Store(Protocol):
     async def list_documents(
         self, tenant_id: str, collection_id: str, *, limit: int = 100, offset: int = 0
     ) -> list[DocumentRecord]: ...
+
+    async def get_document_chunks(
+        self,
+        tenant_id: str,
+        collection_id: str,
+        document_id: str,
+        *,
+        generation_id: str | None = None,
+    ) -> list[ChunkRecord]: ...
+
+    async def purge_generations(
+        self, tenant_id: str, collection_id: str, *, keep_retired: int = 1
+    ) -> int: ...
 
     async def delete_document(self, tenant_id: str, collection_id: str, document_id: str) -> int: ...
 
@@ -224,6 +237,8 @@ class CacheBackend(Protocol):
         payload: dict[str, Any],
         ttl_s: int,
         max_entries: int,
+        tenant_id: str = "",
+        max_entries_per_tenant: int | None = None,
     ) -> None: ...
 
     async def invalidate_collection(self, collection_key: str) -> int: ...
