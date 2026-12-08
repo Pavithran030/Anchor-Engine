@@ -8,6 +8,7 @@ import importlib
 import importlib.util
 import io
 import json
+import logging
 import re
 import zipfile
 from collections.abc import Callable
@@ -23,6 +24,8 @@ from pypdf import PdfReader, PdfWriter
 
 OCRCallable = Callable[[bytes, int], str]
 RenderPageCallable = Callable[[bytes, int, int], bytes]
+
+logger = logging.getLogger("anchor.ingest.parsers")
 
 
 @dataclass
@@ -212,7 +215,7 @@ def _parse_pdf_pymupdf(
                                 )
                             )
                 except Exception:
-                    pass
+                    logger.debug("PDF table extraction failed on a page; continuing", exc_info=True)
 
             if page_text:
                 tiers_used.add(page_tier)
@@ -256,7 +259,7 @@ def parse_pdf_bytes(
             return _parse_pdf_pymupdf(data, tiers=tiers, ocr_dpi=ocr_dpi, ocr_fn=ocr_fn)
         except ImportError as exc:
             raise ImportError(
-                "pdf_engine='pymupdf' requires optional extra 'anchor-engine[pdf-agpl]' "
+                "pdf_engine='pymupdf' requires optional extra 'anchor-rag[pdf-agpl]' "
                 "(AGPL-3.0 / commercial license)."
             ) from exc
     if pdf_engine == "auto" and importlib.util.find_spec("pymupdf") is not None:
@@ -414,6 +417,38 @@ def parse_python_code(text: str, filename: str) -> ParsedDocument:
     return ParsedDocument(segments=segments, mime_type="text/x-python", parser_tier_used="code_ast")
 
 
+MAX_ZIP_ENTRIES = 10_000
+MAX_ZIP_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+MAX_ZIP_COMPRESSION_RATIO = 200
+
+
+def ensure_safe_zip_container(data: bytes) -> None:
+    """Reject Office containers that look like zip bombs before any parser inflates them.
+
+    Declared uncompressed sizes are trustworthy upper bounds because ``zipfile`` refuses to
+    inflate more bytes than an entry declares (and verifies CRCs).
+    """
+    from anchor.core.errors import IngestionError
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            infos = zf.infolist()
+    except zipfile.BadZipFile as exc:
+        raise IngestionError("Malformed Office document (invalid zip container)") from exc
+    if len(infos) > MAX_ZIP_ENTRIES:
+        raise IngestionError(f"Office document has too many entries ({len(infos)})")
+    total = sum(max(0, i.file_size) for i in infos)
+    if total > MAX_ZIP_UNCOMPRESSED_BYTES:
+        raise IngestionError(f"Office document inflates to {total} bytes, over the safety limit")
+    for info in infos:
+        if (
+            info.file_size > 1024 * 1024
+            and info.compress_size > 0
+            and info.file_size / info.compress_size > MAX_ZIP_COMPRESSION_RATIO
+        ):
+            raise IngestionError("Office document entry has a suspicious compression ratio")
+
+
 def parse_docx_bytes(data: bytes) -> ParsedDocument:
     """Parse DOCX XML safely via defusedxml without external dependencies."""
     segments: list[ParsedSegment] = []
@@ -547,14 +582,17 @@ def parse_document_content(
 
     if ext == ".docx" or "wordprocessingml" in mtype:
         raw = content.encode("utf-8") if isinstance(content, str) else content
+        ensure_safe_zip_container(raw)
         return parse_docx_bytes(raw)
 
     if ext == ".pptx" or "presentationml" in mtype:
         raw = content.encode("utf-8") if isinstance(content, str) else content
+        ensure_safe_zip_container(raw)
         return parse_pptx_bytes(raw)
 
     if ext == ".xlsx" or "spreadsheetml" in mtype:
         raw = content.encode("utf-8") if isinstance(content, str) else content
+        ensure_safe_zip_container(raw)
         return parse_xlsx_bytes(raw)
 
     text = content.decode("utf-8", errors="replace") if isinstance(content, bytes) else content

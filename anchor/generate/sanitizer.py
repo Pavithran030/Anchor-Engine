@@ -6,7 +6,15 @@ import re
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
 _UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
-_EXFIL_URL_RE = re.compile(r"https?://[^\s\])]+?\?(?:[^\s]*&)?(?:data|token|secret|key)=", re.I)
+_EXFIL_URL_RE = re.compile(
+    r"https?://[^\s\])>\"']+?\?(?:[^\s\])>\"']*&)?"
+    r"(?:data|token|secret|key|api_key|apikey|password|passwd|session|auth|cookie|payload|exfil)="
+    r"[^\s\])>\"']*",
+    re.I,
+)
+# Markdown images are fetched automatically by most renderers: a zero-click exfiltration channel.
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]{0,500}\]\([^)\s]{0,2000}(?:\s+\"[^\"]{0,200}\")?\)")
+_HTML_IMG_RE = re.compile(r"<img[^>]{0,2000}>", re.I)
 
 _OPEN_TAG = "<think>"
 _CLOSE_TAG = "</think>"
@@ -20,10 +28,52 @@ def strip_reasoning_tags(text: str) -> str:
 
 
 def sanitize_output_text(text: str) -> tuple[str, bool]:
-    """Check generated output for suspicious exfiltration URLs."""
-    if _EXFIL_URL_RE.search(text):
-        return _EXFIL_URL_RE.sub("[REDACTED_URL]", text), True
-    return text, False
+    """Neutralize exfiltration vectors: auto-loading images and secret-bearing URLs."""
+    changed = False
+    for pattern, repl in (
+        (_MD_IMAGE_RE, "[image removed]"),
+        (_HTML_IMG_RE, "[image removed]"),
+        (_EXFIL_URL_RE, "[REDACTED_URL]"),
+    ):
+        if pattern.search(text):
+            text = pattern.sub(repl, text)
+            changed = True
+    return text, changed
+
+
+class StreamingOutputGuard:
+    """Applies :func:`sanitize_output_text` to a token stream.
+
+    Text is released only up to the last whitespace boundary, because URLs and markdown image
+    tokens never contain unescaped whitespace; anything still open is held back until it is
+    complete (or the stream ends).
+    """
+
+    _MAX_HOLD = 4096
+
+    def __init__(self) -> None:
+        self._pending = ""
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self._pending += chunk
+        cut = max(self._pending.rfind(" "), self._pending.rfind("\n"), self._pending.rfind("\t"))
+        if cut < 0:
+            if len(self._pending) < self._MAX_HOLD:
+                return ""
+            cut = len(self._pending) - 1
+        ready, self._pending = self._pending[: cut + 1], self._pending[cut + 1 :]
+        # Keep an unterminated markdown image/link construct buffered until it closes.
+        open_idx = ready.rfind("![")
+        if open_idx != -1 and ")" not in ready[open_idx:] and len(ready) - open_idx < self._MAX_HOLD:
+            self._pending = ready[open_idx:] + self._pending
+            ready = ready[:open_idx]
+        return sanitize_output_text(ready)[0]
+
+    def flush(self) -> str:
+        rest, self._pending = self._pending, ""
+        return sanitize_output_text(rest)[0]
 
 
 class StreamingThinkSanitizer:

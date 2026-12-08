@@ -1,10 +1,10 @@
 # Privacy & Data Governance Policy
 
-This document describes how `anchor-engine` handles user data, telemetry, PII, access control, credentials, and data-subject erasure.
+This document describes how `anchor-rag` handles user data, telemetry, PII, access control, credentials, and data-subject erasure.
 
 ## 1. Zero Phone-Home Telemetry Guarantee
 
-`anchor-engine` collects **no** anonymous usage telemetry, crash reports, analytics pings, or hidden external requests.
+`anchor-rag` collects **no** anonymous usage telemetry, crash reports, analytics pings, or hidden external requests.
 
 - Outbound network connections occur **only** when explicitly configured by the deployer:
   - Remote LLM / embedding API calls (`gemini`, `groq`, `openai_compatible`, `anthropic`) when API keys are supplied.
@@ -34,11 +34,13 @@ This document describes how `anchor-engine` handles user data, telemetry, PII, a
 
 ## 5. Right to Erasure (GDPR Art. 17 / CCPA)
 
-Deployers can remove data at document, source URI, owner (`owner_id`), or collection levels and purge associated semantic cache entries:
+`erase_owner_data(owner_id)` (CLI `anchor erase`, REST `POST /v1/admin/erase`) deletes every document owned by the data subject from **every index generation** (so a later rollback cannot restore it), invalidates the affected semantic caches, and replaces the subject's `user_id` in the audit log with a stable, non-reversible pseudonym. A single erasure event is then recorded with counts only.
 
-- **Python SDK:** `await engine.delete_document(...)`, `await engine.delete_by_owner(...)`, `await engine.erase_owner_data(...)`
-- **REST API:** `DELETE /v1/documents/{document_id}` and `DELETE /v1/documents?owner_id=...`
-- **Note on Audit Logs:** Deletion actions append a structured erasure event (containing `tenant_id`, `user_id`, `action`, `outcome`, without raw document text) to the audit log. Deployers with retention limits should rotate or purge their `.anchor_data/anchor.db` audit tables on their compliance schedule.
+Finer-grained deletion is also available:
+
+- **Python SDK:** `await engine.delete_document(...)`, `await engine.delete_by_source(...)`, `await engine.erase_owner_data(...)`
+- **REST API:** `DELETE /v1/documents/{document_id}` (owner or admin) and `DELETE /v1/documents?owner_id=...` (self, or admin for others)
+- **Retired generations:** `anchor purge-generations --keep N` or `POST /v1/admin/generations/purge` physically removes old index generations.
 
 ## 6. External LLM Data Egress (`allowed_provider_policies`)
 

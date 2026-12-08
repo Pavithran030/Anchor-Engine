@@ -49,6 +49,25 @@ class SQLitePersistentJobQueue:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status, created_at ASC)"
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sources (
+                    tenant_id TEXT NOT NULL,
+                    source_id TEXT NOT NULL,
+                    source_type TEXT NOT NULL,
+                    collection_id TEXT NOT NULL,
+                    config_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, source_id)
+                )
+                """
+            )
+            # Jobs left 'running' by a crashed process are returned to the queue.
+            self._conn.execute(
+                "UPDATE jobs SET status = 'pending', updated_at = ? WHERE status = 'running'",
+                (utc_now().isoformat(),),
+            )
             self._conn.commit()
 
     async def close(self) -> None:
@@ -139,13 +158,32 @@ class SQLitePersistentJobQueue:
                 return None
             now = utc_now().isoformat()
             conn.execute(
-                "UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE job_id = ?",
+                "UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = ? "
+                "WHERE job_id = ? AND status = 'pending'",
                 (now, row["job_id"]),
             )
             conn.commit()
             claimed = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (row["job_id"],)).fetchone()
             assert claimed is not None
             return self._row_to_job(claimed)
+
+    async def claim(self, job_id: str) -> JobRecord | None:
+        """Atomically claim one specific pending job (returns None if it is not pending)."""
+        conn = self._require_conn()
+        async with self._lock:
+            now = utc_now().isoformat()
+            cur = conn.execute(
+                """
+                UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = ?
+                WHERE job_id = ? AND status = 'pending'
+                """,
+                (now, job_id),
+            )
+            conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return self._row_to_job(row) if row is not None else None
 
     async def mark_completed(self, job_id: str, result: dict[str, Any] | None = None) -> JobRecord | None:
         conn = self._require_conn()
@@ -223,3 +261,74 @@ class SQLitePersistentJobQueue:
             "completed": counts.get("completed", 0),
             "dead_letter": counts.get("dead_letter", 0),
         }
+
+    # ------------------------------------------------------------------ source registry
+
+    async def upsert_source(
+        self,
+        *,
+        tenant_id: str,
+        source_id: str,
+        source_type: str,
+        collection_id: str,
+        config: dict[str, Any],
+    ) -> dict[str, Any]:
+        conn = self._require_conn()
+        now = utc_now().isoformat()
+        async with self._lock:
+            conn.execute(
+                """
+                INSERT INTO sources (
+                    tenant_id, source_id, source_type, collection_id, config_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(tenant_id, source_id) DO UPDATE SET
+                    source_type=excluded.source_type,
+                    collection_id=excluded.collection_id,
+                    config_json=excluded.config_json,
+                    updated_at=excluded.updated_at
+                """,
+                (tenant_id, source_id, source_type, collection_id, json.dumps(config), now, now),
+            )
+            conn.commit()
+        return {
+            "source_id": source_id,
+            "tenant_id": tenant_id,
+            "source_type": source_type,
+            "collection_id": collection_id,
+            "config": config,
+        }
+
+    @staticmethod
+    def _row_to_source(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "source_id": row["source_id"],
+            "tenant_id": row["tenant_id"],
+            "source_type": row["source_type"],
+            "collection_id": row["collection_id"],
+            "config": json.loads(row["config_json"]),
+        }
+
+    async def get_source(self, tenant_id: str, source_id: str) -> dict[str, Any] | None:
+        conn = self._require_conn()
+        async with self._lock:
+            row = conn.execute(
+                "SELECT * FROM sources WHERE tenant_id = ? AND source_id = ?", (tenant_id, source_id)
+            ).fetchone()
+        return self._row_to_source(row) if row is not None else None
+
+    async def list_sources(self, tenant_id: str) -> list[dict[str, Any]]:
+        conn = self._require_conn()
+        async with self._lock:
+            rows = conn.execute(
+                "SELECT * FROM sources WHERE tenant_id = ? ORDER BY source_id", (tenant_id,)
+            ).fetchall()
+        return [self._row_to_source(r) for r in rows]
+
+    async def delete_source(self, tenant_id: str, source_id: str) -> bool:
+        conn = self._require_conn()
+        async with self._lock:
+            cur = conn.execute(
+                "DELETE FROM sources WHERE tenant_id = ? AND source_id = ?", (tenant_id, source_id)
+            )
+            conn.commit()
+            return cur.rowcount > 0

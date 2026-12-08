@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 
 from anchor.core.interfaces import LLMProvider
 from anchor.core.models import ChunkRecord
 
+logger = logging.getLogger("anchor.ingest.contextualizer")
 
 class ChunkContextualizer:
     """Prepends situating document/section context to chunks with caching and cost caps."""
@@ -59,7 +61,7 @@ class ChunkContextualizer:
                     if summary.strip():
                         prefix_parts.append(summary.strip())
                 except Exception:
-                    pass
+                    logger.debug("LLM contextualization failed; using heuristic prefix", exc_info=True)
             elif doc_gist:
                 prefix_parts.append(f"Context: {doc_gist[:140]}")
 

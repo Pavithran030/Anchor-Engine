@@ -13,7 +13,13 @@ from pydantic import BaseModel, Field, model_validator
 from pydantic import ValidationError as PydanticValidationError
 
 from anchor.core.errors import ConfigError
-from anchor.core.models import DataPolicy, GraderFailurePolicy, OnUnsupportedPolicy, VerifyMode
+from anchor.core.models import (
+    DataPolicy,
+    GraderFailurePolicy,
+    OnUnsupportedPolicy,
+    VerifyMode,
+    default_data_policies,
+)
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 
@@ -27,10 +33,11 @@ def load_anchor_env(env_path: str | Path | None = None, *, force: bool = False) 
         if not target.exists():
             return False
         return bool(load_dotenv(dotenv_path=target, override=False))
+    # Only the working directory's .env is honoured: never walk up into parent directories.
     candidate = Path.cwd() / ".env"
     if candidate.exists():
         return bool(load_dotenv(dotenv_path=candidate, override=False))
-    return bool(load_dotenv(override=False))
+    return False
 
 
 def interpolate_env_vars(value: Any) -> Any:
@@ -52,10 +59,34 @@ def interpolate_env_vars(value: Any) -> Any:
     return value
 
 
+def _default_cors_origins() -> list[str]:
+    raw = os.environ.get("ANCHOR_CORS_ORIGINS", "").strip()
+    if raw:
+        return [o.strip() for o in raw.split(",") if o.strip()]
+    return ["http://localhost:8000", "http://127.0.0.1:8000"]
+
+
+PdfTier = Literal["native", "low_level", "ocr"]
+CacheScope = Literal["tenant", "acl"]
+SourceType = Literal["push", "web", "filesystem", "git", "sql_table"]
+
+
+def _default_pdf_cascade() -> list[PdfTier]:
+    return ["native", "low_level", "ocr"]
+
+
+def _default_cache_scope() -> list[CacheScope]:
+    return ["tenant", "acl"]
+
+
+def _default_source_types() -> list[SourceType]:
+    return ["push", "web"]
+
+
 class PDFConfig(BaseModel):
     engine: Literal["pypdf", "pymupdf", "auto"] = "pypdf"
-    cascade: list[Literal["native", "low_level", "ocr"]] = Field(
-        default_factory=lambda: ["native", "low_level", "ocr"]
+    cascade: list[PdfTier] = Field(
+        default_factory=_default_pdf_cascade
     )
     ocr_dpi: int = Field(default=150, ge=72, le=600)
 
@@ -155,21 +186,41 @@ class SemanticCacheConfig(BaseModel):
     enabled: bool = True
     threshold: float = Field(default=0.95, ge=0.5, le=1.0)
     max_entries: int = Field(default=500, ge=1, le=100000)
+    max_entries_per_tenant: int = Field(default=200, ge=1, le=100000)
     ttl_s: int = Field(default=86400, ge=1)
-    scope: list[Literal["tenant", "acl"]] = Field(default_factory=lambda: ["tenant", "acl"])
+    scope: list[CacheScope] = Field(default_factory=_default_cache_scope)
+
+    @model_validator(mode="after")
+    def _validate_scope(self) -> SemanticCacheConfig:
+        if "tenant" not in self.scope or "acl" not in self.scope:
+            raise ValueError(
+                "cache.semantic.scope must include both 'tenant' and 'acl'; a narrower scope "
+                "would share cached answers across tenants or permission levels"
+            )
+        return self
 
 
 class CacheConfig(BaseModel):
+    backend: Literal["auto", "memory", "embedded", "redis"] = "auto"
+    redis_url: str | None = Field(default=None, description="Required when cache.backend is 'redis'")
     semantic: SemanticCacheConfig = Field(default_factory=SemanticCacheConfig)
+
+    @model_validator(mode="after")
+    def _validate_backend(self) -> CacheConfig:
+        if self.backend == "redis" and not self.redis_url:
+            raise ValueError("cache.redis_url is required when cache.backend is 'redis'")
+        return self
 
 
 class ProviderSpec(BaseModel):
     name: str
-    type: Literal["gemini", "groq", "openai_compatible", "anthropic", "ollama", "local_extractive", "mock"] = (
+    type: Literal["gemini", "groq", "openai_compatible", "anthropic", "ollama"] = (
         "openai_compatible"
     )
     policy: DataPolicy = "trusted-cloud"
-    model: str = "gpt-4o-mini"
+    model: str | None = Field(
+        default=None, description="Model id; defaults to a sensible per-provider model when omitted"
+    )
     base_url: str | None = None
     api_key: str | None = None
     enabled: bool = True
@@ -191,21 +242,59 @@ class GenerationConfig(BaseModel):
     verify: VerifyConfig = Field(default_factory=VerifyConfig)
 
 
+class SourcePolicyConfig(BaseModel):
+    """Operator allow-lists for connectors that can be triggered over the network API."""
+
+    allowed_types: list[SourceType] = Field(
+        default_factory=_default_source_types
+    )
+    filesystem_roots: list[str] = Field(
+        default_factory=list,
+        description="Directories under which filesystem/git sources may be registered via the API",
+    )
+    sql_dsns: list[str] = Field(
+        default_factory=list, description="Exact SQL DSNs that sql_table sources may use via the API"
+    )
+    web_allowed_domains: list[str] = Field(
+        default_factory=list,
+        description="If non-empty, web sources may only fetch these domains (and subdomains)",
+    )
+    allow_http: bool = False
+
+
+class RateLimitConfig(BaseModel):
+    enabled: bool = True
+    requests_per_minute: int = Field(default=600, ge=1, le=1_000_000)
+    burst: int = Field(default=120, ge=1, le=100_000)
+
+
 class SecurityConfig(BaseModel):
     acl: Literal["required", "optional"] = "required"
     shield_sources: bool = True
+    sources: SourcePolicyConfig = Field(default_factory=SourcePolicyConfig)
+    rate_limit: RateLimitConfig = Field(default_factory=RateLimitConfig)
+    public_metrics: bool = False
     allowed_provider_policies: list[DataPolicy] = Field(
-        default_factory=lambda: ["local", "trusted-cloud"]
+        default_factory=default_data_policies
     )
-    cors_origins: list[str] = Field(
-        default_factory=lambda: ["http://localhost:8000", "http://127.0.0.1:8000"]
-    )
+    cors_origins: list[str] = Field(default_factory=lambda: _default_cors_origins())
 
 
 class StoreConfig(BaseModel):
     backend: Literal["embedded", "memory", "postgres", "qdrant"] = "embedded"
-    data_dir: str = ".anchor_data"
-    dsn: str | None = None
+    data_dir: str = Field(default_factory=lambda: os.environ.get("ANCHOR_DATA_DIR") or ".anchor_data")
+    dsn: str | None = Field(default=None, description="PostgreSQL DSN for backend=postgres")
+    url: str | None = Field(default=None, description="Qdrant URL (or ':memory:') for backend=qdrant")
+    qdrant_api_key: str | None = None
+    keep_retired_generations: int = Field(default=1, ge=0, le=100)
+
+    @model_validator(mode="after")
+    def _validate_backend(self) -> StoreConfig:
+        if self.backend == "postgres" and not self.dsn:
+            raise ValueError("store.dsn is required when store.backend is 'postgres'")
+        if self.backend == "qdrant" and not self.url:
+            raise ValueError("store.url is required when store.backend is 'qdrant'")
+        return self
 
 
 class PipelineConfig(BaseModel):

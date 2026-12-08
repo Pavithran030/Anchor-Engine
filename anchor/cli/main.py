@@ -1,4 +1,4 @@
-"""Anchor Typer CLI: init, serve, ingest, attach, search, ask, eval, autotune, rollback, mcp."""
+"""Anchor Typer CLI: init, serve, ingest, attach, search, ask, eval, autotune, rollback, erase, mcp."""
 
 from __future__ import annotations
 
@@ -31,9 +31,16 @@ app = typer.Typer(
 )
 
 
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_VISIBILITIES = ("public", "private", "restricted")
+
+
 def _load_cfg(config_path: Path | None) -> PipelineConfig:
     load_anchor_env()
-    if config_path is not None and config_path.exists():
+    if config_path is not None:
+        if not config_path.exists():
+            typer.echo(f"Config file not found: {config_path}", err=True)
+            raise typer.Exit(code=2)
         return load_pipeline_config(config_path)
     default_path = Path("pipeline.yaml")
     if default_path.exists():
@@ -61,16 +68,51 @@ def serve(
     config: Annotated[Path | None, typer.Option("--config", "-c", help="Path to pipeline.yaml")] = None,
     host: Annotated[str, typer.Option("--host", help="Bind host")] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port", help="Bind port")] = 8000,
-    allow_anonymous: Annotated[bool, typer.Option("--allow-anonymous/--require-auth", help="Allow unauthenticated local dev access when no keys configured")] = True,
+    allow_anonymous: Annotated[
+        bool | None,
+        typer.Option(
+            "--allow-anonymous/--require-auth",
+            help=(
+                "Anonymous local-dev access (identity taken from X-Tenant-Id/X-User-Id/X-Roles). "
+                "Default: allowed only on a loopback host with no API keys or JWT secret configured."
+            ),
+        ),
+    ] = None,
+    proxy_headers: Annotated[bool, typer.Option("--proxy-headers/--no-proxy-headers", help="Trust X-Forwarded-* from a reverse proxy")] = False,
 ) -> None:
-    """Start the local Anchor FastAPI + SSE + Admin Console server (no Docker)."""
+    """Start the Anchor FastAPI + SSE + Admin Console server (no Docker)."""
     from anchor.api.app import create_app
-    from anchor.security.auth import AuthManager
 
     cfg = _load_cfg(config)
-    auth = AuthManager(allow_anonymous=allow_anonymous)
+    loopback = host in _LOOPBACK_HOSTS
+    anonymous = loopback if allow_anonymous is None else allow_anonymous
+    auth = AuthManager(allow_anonymous=anonymous)
+    if anonymous and not loopback and not auth.has_configured_keys():
+        typer.echo(
+            f"Refusing to serve anonymously on non-loopback host {host!r}. Configure "
+            "ANCHOR_API_KEYS or ANCHOR_JWT_SECRET (and use --require-auth).",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    if not auth.allow_anonymous and not auth.has_configured_keys() and not loopback:
+        typer.echo(
+            "Warning: no API keys or JWT secret configured; every /v1 request will be rejected.",
+            err=True,
+        )
+    if auth.allow_anonymous:
+        typer.echo(
+            "Anonymous local-development mode: identity headers are trusted. Do not expose this port.",
+            err=True,
+        )
     api_app = create_app(config=cfg, auth_manager=auth)
-    uvicorn.run(api_app, host=host, port=port, log_level="info")
+    uvicorn.run(
+        api_app,
+        host=host,
+        port=port,
+        log_level="info",
+        proxy_headers=proxy_headers,
+        server_header=False,
+    )
 
 
 @app.command()
@@ -79,16 +121,25 @@ def ingest(
     config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
     collection: Annotated[str, typer.Option("--collection")] = "default",
     tenant: Annotated[str, typer.Option("--tenant")] = "default",
-    visibility: Annotated[str, typer.Option("--visibility")] = "public",
+    visibility: Annotated[str, typer.Option("--visibility", help="public | private | restricted")] = "public",
+    owner: Annotated[str | None, typer.Option("--owner", help="Owner user id for the ingested documents")] = None,
+    roles: Annotated[str, typer.Option("--roles", help="Comma-separated roles allowed to read")] = "",
 ) -> None:
     """Ingest a local file or directory into an Anchor collection."""
+    if visibility not in _VISIBILITIES:
+        typer.echo(f"--visibility must be one of {', '.join(_VISIBILITIES)}", err=True)
+        raise typer.Exit(code=2)
     cfg = _load_cfg(config)
 
     async def _run() -> None:
         engine = AnchorEngine(config=cfg)
         await engine.initialize(warmup=False)
         try:
-            acl = ACL(visibility=visibility)  # type: ignore[arg-type]
+            acl = ACL(
+                visibility=visibility,  # type: ignore[arg-type]
+                owner_id=owner,
+                allowed_roles=[r.strip() for r in roles.split(",") if r.strip()],
+            )
             if path.is_dir():
                 results = await engine.sync_source(
                     source_type="filesystem",
@@ -107,7 +158,7 @@ def ingest(
                     DocumentInput(
                         tenant_id=tenant,
                         collection_id=collection,
-                        source_uri=f"fs://{path.name}",
+                        source_uri=f"fs://{path.resolve().as_posix()}",
                         display_name=path.name,
                         content=path.read_bytes(),
                         acl=acl,
@@ -336,17 +387,18 @@ def rollback(
 def compliance(
     config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
-    allow_anonymous: Annotated[bool, typer.Option("--allow-anonymous/--require-auth")] = True,
+    allow_anonymous: Annotated[bool | None, typer.Option("--allow-anonymous/--require-auth")] = None,
     strict: Annotated[bool, typer.Option("--strict", help="Treat warnings as failures")] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Emit structured JSON report")] = False,
 ) -> None:
     """Run legal, privacy, security, and responsible-AI preflight checks."""
     cfg = _load_cfg(config)
-    auth = AuthManager(allow_anonymous=allow_anonymous)
+    anonymous = (host in _LOOPBACK_HOSTS) if allow_anonymous is None else allow_anonymous
+    auth = AuthManager(allow_anonymous=anonymous)
     report = evaluate_compliance(
         cfg,
         host=host,
-        allow_anonymous=allow_anonymous,
+        allow_anonymous=auth.allow_anonymous,
         auth_manager=auth,
     )
     if as_json:
@@ -370,12 +422,97 @@ def compliance(
 def mcp(
     config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
     transport: Annotated[str, typer.Option("--transport", help="stdio or streamable-http")] = "stdio",
+    tenant: Annotated[str, typer.Option("--tenant", help="Tenant for stdio sessions")] = "default",
+    user: Annotated[str, typer.Option("--user", help="User id for stdio sessions")] = "mcp-agent",
+    roles: Annotated[str, typer.Option("--roles", help="Comma-separated roles for stdio sessions")] = "",
+    host: Annotated[str, typer.Option("--host", help="Bind host for streamable-http")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", help="Bind port for streamable-http")] = 8001,
 ) -> None:
-    """Start the Anchor MCP server for IDEs and agents."""
+    """Start the Anchor MCP server for IDEs and agents.
+
+    stdio sessions act as the principal given by --tenant/--user/--roles. streamable-http requires
+    a bearer token (Anchor API key or JWT) on every request.
+    """
+    if transport not in {"stdio", "streamable-http"}:
+        typer.echo("--transport must be 'stdio' or 'streamable-http'", err=True)
+        raise typer.Exit(code=2)
     cfg = _load_cfg(config)
     engine = AnchorEngine(config=cfg)
-    server = create_mcp_server(engine=engine)
-    server.run(transport=transport)  # type: ignore[arg-type]
+    if transport == "stdio":
+        principal = Principal(
+            tenant_id=tenant,
+            user_id=user,
+            roles=[r.strip() for r in roles.split(",") if r.strip()],
+            auth_method="mcp_stdio",
+        )
+        create_mcp_server(engine=engine, principal=principal).run(transport="stdio")
+        return
+    if not engine.auth.has_configured_keys():
+        typer.echo(
+            "streamable-http requires ANCHOR_API_KEYS or ANCHOR_JWT_SECRET to authenticate clients.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    server = create_mcp_server(engine=engine, http_auth=True, host=host, port=port)
+    server.run(transport="streamable-http", host=host, port=port)
+
+
+@app.command()
+def erase(
+    owner_id: Annotated[str, typer.Argument(help="Data subject (document owner) to erase")],
+    tenant: Annotated[str, typer.Option("--tenant")] = "default",
+    collection: Annotated[str | None, typer.Option("--collection", help="Limit to one collection")] = None,
+    config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
+    yes: Annotated[bool, typer.Option("--yes", help="Do not ask for confirmation")] = False,
+) -> None:
+    """GDPR/CCPA right-to-erasure: delete a data subject's documents from every generation."""
+    if not yes:
+        typer.confirm(
+            f"Permanently delete all documents owned by {owner_id!r} in tenant {tenant!r}?",
+            abort=True,
+        )
+    cfg = _load_cfg(config)
+
+    async def _run() -> None:
+        engine = AnchorEngine(config=cfg)
+        await engine.initialize(warmup=False)
+        try:
+            deleted = await engine.erase_owner_data(owner_id, tenant_id=tenant, collection_id=collection)
+            typer.echo(f"Erased {deleted} document(s) owned by {owner_id!r} in tenant {tenant!r}")
+        finally:
+            await engine.close()
+
+    asyncio.run(_run())
+
+
+@app.command(name="purge-generations")
+def purge_generations(
+    collection: Annotated[str, typer.Option("--collection")] = "default",
+    tenant: Annotated[str, typer.Option("--tenant")] = "default",
+    keep: Annotated[int, typer.Option("--keep", help="Retired generations to keep for rollback")] = 1,
+    config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
+) -> None:
+    """Physically delete old retired index generations to reclaim disk space."""
+    cfg = _load_cfg(config)
+
+    async def _run() -> None:
+        engine = AnchorEngine(config=cfg)
+        await engine.initialize(warmup=False)
+        try:
+            purged = await engine.store.purge_generations(tenant, collection, keep_retired=keep)
+            typer.echo(f"Purged {purged} retired generation(s) from {tenant}/{collection}")
+        finally:
+            await engine.close()
+
+    asyncio.run(_run())
+
+
+@app.command()
+def version() -> None:
+    """Print the installed anchor-rag version."""
+    from anchor import __version__
+
+    typer.echo(__version__)
 
 
 if __name__ == "__main__":
