@@ -12,6 +12,10 @@ Fixes from a full parallel code review of 0.1.0.
 - **Stores:** SQLite work is cancellation-safe (a cancelled request can no longer leak a half-finished transaction to the next one); `close()` waits for in-flight reads; memory-store sibling and dense-search behaviour now match the other adapters; pgvector queries with a mismatched dimension return no hits instead of an error.
 - **Jobs:** claiming is atomic across processes, and only stale `running` jobs are reclaimed on start-up.
 - **Eval:** retrieval metrics rank documents rather than duplicate chunks (nDCG can no longer exceed 1).
+- **Streaming parity:** `/answer/stream` now applies `on_unsupported: regenerate` like `/answer`; after a regeneration both report the provider that produced the returned answer.
+- **Gemini embeddings** are sent in batches of 100 (the API limit) and the returned vector count is validated.
+- **PDFs** protected only by an owner password are opened; truly password-protected PDFs fail with a clear error.
+- **Router:** "multiple" alone no longer forces the slower complex lane.
 
 
 ## 0.1.0 (2026-12-08)

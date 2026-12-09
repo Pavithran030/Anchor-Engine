@@ -23,7 +23,7 @@ _EXACT_ID_RE = re.compile(
 _COMPLEX_MARKERS_RE = re.compile(
     r"\b(?:compare|comparison|versus|vs\.?|trade-?offs?|differences?\s+between|explain\s+why|"
     r"step\s+by\s+step|root\s+cause|synthesize|pros\s+and\s+cons|across\s+all|how\s+does.*interact|"
-    r"multiple|and\s+also|architecture\s+of)\b",
+    r"multiple\s+(?:sources|documents|systems|steps)|and\s+also|architecture\s+of)\b",
     re.I,
 )
 _AGENTIC_MARKERS_RE = re.compile(
