@@ -164,8 +164,14 @@ class OpenAICompatibleProvider:
                     raw = line[5:].strip()
                     if raw == "[DONE]":
                         break
-                    chunk = json.loads(raw)
-                    delta = chunk.get("choices", [{}])[0].get("delta", {}).get("content")
+                    try:
+                        chunk = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue  # e.g. Azure prompt_filter_results or a trailing usage chunk
+                    delta = (choices[0].get("delta") or {}).get("content")
                     if delta:
                         yield str(delta)
         except httpx.TimeoutException as exc:
@@ -432,7 +438,7 @@ class AnthropicProvider:
         payload: dict[str, Any] = {
             "model": self.model,
             "max_tokens": max_tokens,
-            "temperature": temperature,
+            "temperature": min(max(temperature, 0.0), 1.0),
             "messages": chat_msgs,
         }
         if system_msgs:
@@ -482,7 +488,7 @@ class AnthropicProvider:
         payload: dict[str, Any] = {
             "model": self.model,
             "max_tokens": max_tokens,
-            "temperature": temperature,
+            "temperature": min(max(temperature, 0.0), 1.0),
             "messages": [m for m in messages if m["role"] != "system"],
             "stream": True,
         }
@@ -630,7 +636,16 @@ class OllamaProvider:
                 async for line in resp.aiter_lines():
                     if not line:
                         continue
-                    data = json.loads(line)
+                    try:
+                        data = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if data.get("error"):
+                        raise ProviderError(
+                            f"Ollama stream error: {str(data['error'])[:200]}",
+                            provider_name=self._name,
+                            retryable=False,
+                        )
                     chunk = data.get("message", {}).get("content")
                     if chunk:
                         yield str(chunk)

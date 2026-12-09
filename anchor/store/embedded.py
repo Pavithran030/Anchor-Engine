@@ -71,6 +71,20 @@ class _VectorIndex:
     by_dim: dict[int, tuple[np.ndarray, list[str], dict[str, int]]]
 
 
+async def _run_to_completion(fn: Callable[[], T]) -> T:
+    """Run ``fn`` in a worker thread; if the awaiting task is cancelled, still wait for the thread.
+
+    Releasing a lock or pooled connection while its thread is mid-transaction would let the next
+    caller observe (or commit) half-finished work.
+    """
+    fut = asyncio.get_running_loop().run_in_executor(None, fn)
+    try:
+        return await asyncio.shield(fut)
+    except asyncio.CancelledError:
+        await asyncio.wait({fut})
+        raise
+
+
 class EmbeddedStore:
     """Single-directory embedded SQLite store with FTS5 BM25, float32 vectors, and generations."""
 
@@ -122,6 +136,10 @@ class EmbeddedStore:
 
     async def close(self) -> None:
         async with self._write_lock:
+            # Wait for in-flight reads to hand their connections back before closing them.
+            if self._readers is not None:
+                for _ in range(len(self._reader_conns)):
+                    await self._readers.get()
             for conn in self._reader_conns:
                 conn.close()
             self._reader_conns.clear()
@@ -146,14 +164,14 @@ class EmbeddedStore:
                     conn.rollback()
                     raise
 
-            return await asyncio.to_thread(_run)
+            return await _run_to_completion(_run)
 
     async def _read(self, fn: Callable[..., T], *args: Any) -> T:
         if self._readers is None:
             raise RuntimeError("EmbeddedStore must be initialized before use")
         conn = await self._readers.get()
         try:
-            return await asyncio.to_thread(fn, conn, *args)
+            return await _run_to_completion(lambda: fn(conn, *args))
         finally:
             if self._readers is not None:
                 self._readers.put_nowait(conn)

@@ -1,0 +1,168 @@
+"""Regression tests for the second (parallel) code-review round."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from anchor.api.app import create_app
+from anchor.control.agentic import AgenticRunner
+from anchor.core.config import PipelineConfig, VerifyConfig
+from anchor.core.errors import ValidationError
+from anchor.core.models import ACL, ChunkRecord, Principal, ScoredChunk
+from anchor.eval.metrics import ndcg_at_k
+from anchor.generate.cascade import ProviderCascade
+from anchor.generate.providers import StaticTestProvider
+from anchor.generate.verifier import ClaimCitationVerifier
+from anchor.ingest.parsers import parse_html_text
+from anchor.retrieve.context import ContextBuilder
+from anchor.retrieve.embedders import HashDenseEmbedder
+from anchor.retrieve.rerankers import calibrate_logit_score
+from anchor.security.acl import compile_sqlite_metadata_where
+from anchor.security.auth import AuthManager
+from anchor.store._utils import build_fts5_match_query
+from anchor.store.memory import InMemoryStore
+
+
+def _client(tmp_path: Path) -> TestClient:
+    cfg = PipelineConfig()
+    cfg.store.data_dir = str(tmp_path / "data")
+    auth = AuthManager(api_keys_raw="a-key:acme:alice:eng;b-key:acme:bob:eng")
+    return TestClient(create_app(config=cfg, auth_manager=auth, providers=[]))
+
+
+def test_inline_ingests_without_ids_never_overwrite_each_other(tmp_path: Path) -> None:
+    with _client(tmp_path) as client:
+        ids = {
+            client.post(
+                "/v1/documents", headers=h, json={"content": f"note number {i} about topic {i}"}
+            ).json()["document_id"]
+            for i, h in enumerate([{"X-API-Key": "a-key"}, {"X-API-Key": "a-key"}, {"X-API-Key": "b-key"}])
+        }
+        assert len(ids) == 3
+        blank = client.post("/v1/documents", headers={"X-API-Key": "a-key"}, json={"content": "   "})
+        assert blank.status_code == 422
+
+
+def test_nested_metadata_filter_values_are_rejected_not_500(tmp_path: Path) -> None:
+    with _client(tmp_path) as client:
+        for flt in ({"k": {"x": 1}}, {"k": [{"x": 1}]}):
+            r = client.post(
+                "/v1/search", headers={"X-API-Key": "a-key"}, json={"query": "cats", "metadata_filter": flt}
+            )
+            assert r.status_code == 422, r.text
+    with pytest.raises(ValidationError):
+        compile_sqlite_metadata_where({"k": {"x": 1}})
+
+
+def test_html_edge_cases_and_nested_blocks() -> None:
+    assert parse_html_text("   ").segments == []
+    assert isinstance(parse_html_text("<!-- only a comment -->").segments, list)  # no crash
+    xhtml = '<?xml version="1.0" encoding="utf-8"?><html><body><p>Hello XHTML</p></body></html>'
+    assert "Hello XHTML" in " ".join(s.text for s in parse_html_text(xhtml).segments)
+    doc = parse_html_text("<html><body><ul><li><p>Alpha item</p></li></ul></body></html>")
+    assert " ".join(s.text for s in doc.segments).count("Alpha item") == 1
+
+
+def test_nan_rerank_scores_rank_last() -> None:
+    assert calibrate_logit_score(math.nan) == 0.0
+    assert calibrate_logit_score(math.inf) == 0.0
+
+
+def test_unicode_queries_are_searchable() -> None:
+    assert build_fts5_match_query("café дом 東京")
+    assert "café" in build_fts5_match_query("café")
+    assert any(HashDenseEmbedder(64)._encode_one("数据库超时配置"))
+
+
+async def test_context_builder_respects_budget_even_for_first_block() -> None:
+    chunk = ChunkRecord(
+        chunk_id="c",
+        tenant_id="t",
+        collection_id="k",
+        generation_id="g",
+        document_id="d",
+        text="word " * 3000,
+        acl=ACL(visibility="public"),
+    )
+    built = await ContextBuilder(store=InMemoryStore(), token_budget=500, expand_parents=False).build(
+        tenant_id="t", collection_id="k", principal=Principal(), scored_chunks=[ScoredChunk(chunk=chunk)]
+    )
+    assert built.estimated_tokens <= 520
+
+
+async def test_empty_llm_answers_are_not_success_or_verified() -> None:
+    assert ClaimCitationVerifier(VerifyConfig()).verify("", [], []).verified is False
+    empty = StaticTestProvider(name="empty", handler=lambda *a, **k: "   ")
+    res = await ProviderCascade(providers=[empty]).generate_with_fallback(
+        messages=[{"role": "user", "content": "q"}]
+    )
+    assert res.extractive_fallback is True
+
+
+def test_agentic_splits_multi_part_questions() -> None:
+    parts = AgenticRunner._decompose_query("What is GDPR? What is HIPAA?")
+    assert "What is GDPR" in parts and "What is HIPAA" in parts
+    parts = AgenticRunner._decompose_query("refund policy; shipping policy")
+    assert "refund policy" in parts and "shipping policy" in parts
+
+
+def test_ndcg_never_exceeds_one_with_duplicate_documents() -> None:
+    assert ndcg_at_k({"A"}, list(dict.fromkeys(["A", "A", "A", "B"])), 10) <= 1.0
+
+
+def test_router_keeps_simple_questions_simple() -> None:
+    from anchor.retrieve.router import AdaptiveQueryRouter
+
+    assert AdaptiveQueryRouter().route("Can I upload multiple files?").lane != "complex"
+
+
+async def test_gemini_embeddings_are_batched_by_100() -> None:
+    import httpx
+
+    from anchor.retrieve.embedders import GeminiEmbedder
+
+    sizes: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        reqs = json.loads(request.content)["requests"]
+        sizes.append(len(reqs))
+        return httpx.Response(200, json={"embeddings": [{"values": [1.0, 0.0]} for _ in reqs]})
+
+    emb = GeminiEmbedder(api_key="k", dimension=2, transport=httpx.MockTransport(handler))
+    vecs = await emb.embed_documents([f"t{i}" for i in range(250)])
+    assert len(vecs) == 250 and sizes == [100, 100, 50]
+
+
+async def test_streaming_regenerates_unsupported_answers_like_run() -> None:
+    from anchor.sdk.engine import AnchorEngine
+
+    calls = {"n": 0}
+
+    def handler(messages: list[dict[str, str]], **_: object) -> str:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return "Unicorns govern the moon colony since 1802 according to sources."
+        return "Deployments use blue green releases with automated rollback [Document 1]."
+
+    cfg = PipelineConfig()
+    cfg.store.backend = "memory"
+    cfg.generation.verify.on_unsupported = "regenerate"
+    provider = StaticTestProvider(name="p", policy="local", handler=handler)
+    async with AnchorEngine(config=cfg, providers=[provider]) as engine:
+        await engine.ingest_text(
+            "Deployments use blue green releases with automated rollback.",
+            display_name="ops.md",
+            visibility="public",
+        )
+        events = [
+            e async for e in engine.stream_answer("How do deployments release?", principal=Principal(user_id="u"))
+        ]
+    done = next(d for ev, d in events if ev == "done")
+    assert "Unicorns" not in done["answer"]
+    assert done["verified"] is True

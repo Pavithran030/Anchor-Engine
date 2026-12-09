@@ -18,9 +18,12 @@ from typing import Any
 
 import openpyxl
 from defusedxml import ElementTree as DefusedET
+from lxml import etree
 from lxml import html as lxml_html
 from pptx import Presentation
 from pypdf import PdfReader, PdfWriter
+
+from anchor.core.errors import IngestionError
 
 OCRCallable = Callable[[bytes, int], str]
 RenderPageCallable = Callable[[bytes, int, int], bytes]
@@ -81,6 +84,15 @@ def _parse_pdf_pypdf(
     segments: list[ParsedSegment] = []
     tiers_used: set[str] = set()
     reader = PdfReader(io.BytesIO(data))
+    if reader.is_encrypted:
+        # Many "protected" PDFs only carry an owner password; an empty user password opens them.
+        try:
+            if not reader.decrypt(""):
+                raise IngestionError("PDF is password-protected")
+        except IngestionError:
+            raise
+        except Exception as exc:
+            raise IngestionError("PDF is password-protected or uses unsupported encryption") from exc
 
     for page_idx, page in enumerate(reader.pages, start=1):
         page_text = ""
@@ -335,7 +347,13 @@ def parse_markdown_text(text: str) -> ParsedDocument:
 
 def parse_html_text(text: str) -> ParsedDocument:
     """Parse HTML stripping scripts/nav and preserving headings and intact tables."""
-    tree = lxml_html.fromstring(text or "<html></html>")
+    if not text or not text.strip():
+        return ParsedDocument(segments=[], mime_type="text/html", parser_tier_used="html")
+    try:
+        # Parse bytes so XHTML documents with an <?xml encoding=...?> declaration are accepted.
+        tree = lxml_html.fromstring(text.encode("utf-8"))
+    except (etree.ParserError, ValueError):
+        return ParsedDocument(segments=[], mime_type="text/html", parser_tier_used="html")
     for bad_tag in tree.xpath("//script|//style|//noscript|//nav|//footer"):
         parent = bad_tag.getparent()
         if parent is not None:
@@ -378,7 +396,9 @@ def parse_html_text(text: str) -> ParsedDocument:
                 )
         elif tag in {"p", "li", "blockquote", "pre"}:
             # Skip elements nested inside a table already extracted
-            if any(anc.tag == "table" for anc in elem.iterancestors()):
+            if any(
+                anc.tag in {"table", "p", "li", "blockquote", "pre"} for anc in elem.iterancestors()
+            ):
                 continue
             txt = " ".join(elem.itertext()).strip()
             if txt:
@@ -428,8 +448,6 @@ def ensure_safe_zip_container(data: bytes) -> None:
     Declared uncompressed sizes are trustworthy upper bounds because ``zipfile`` refuses to
     inflate more bytes than an entry declares (and verifies CRCs).
     """
-    from anchor.core.errors import IngestionError
-
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
             infos = zf.infolist()

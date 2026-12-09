@@ -326,7 +326,7 @@ class CRAGController:
             if decision.lane in ("complex", "agentic")
             else self.config.retrieval.lanes.simple
         )
-        max_rewrites = lane_cfg.max_rewrites if decision.lane in ("complex", "agentic") else 0
+        max_rewrites = lane_cfg.max_rewrites
         require_acl = self.config.security.acl == "required"
         has_llm = bool(self.cascade._eligible_providers(allowed_policies))
 
@@ -365,7 +365,9 @@ class CRAGController:
 
             with self.traces.span(trace_id, "confidence_gate", {"top_score": round(top_score, 4), "tau": tau}) as detail:
                 bypass_grader = bool(hits) and (
-                    lane_cfg.grading == "none" or top_score >= tau or not has_llm
+                    lane_cfg.grading == "none"
+                    or not has_llm
+                    or (lane_cfg.grading != "always" and top_score >= tau)
                 )
                 detail["bypassed"] = bypass_grader
 
@@ -553,9 +555,14 @@ class CRAGController:
                     max_tokens=max_tokens,
                 )
                 state.llm_calls += regen.llm_calls
+                gen_res = regen  # report the provider/fallback of the answer actually returned
+                state.flags.extractive_fallback = regen.extractive_fallback
                 ver_res = self.verifier.verify(
                     regen.text, [sc.chunk for sc in state.relevant_chunks], citations
                 )
+                if regen.extractive_fallback:
+                    ver_res.abstained = False
+                    ver_res.final_answer = regen.text
             detail.update({"verified": ver_res.verified, "abstained": ver_res.abstained})
 
         if ver_res.abstained:
@@ -728,6 +735,30 @@ class CRAGController:
         if final_cascade.extractive_fallback:
             ver_res.abstained = False
             ver_res.final_answer = final_cascade.text
+        elif not ver_res.verified and verify_cfg.on_unsupported == "regenerate":
+            # Same policy as run(): one strict regeneration before giving the answer back.
+            yield "step", {"node": "regenerate", "status": "started", "duration_ms": 0.0, "detail": {}}
+            regen = await self.cascade.generate_with_fallback(
+                messages=build_grounded_messages(
+                    query=query,
+                    formatted_context=formatted_context,
+                    conversation_history=conversation_history,
+                    strict_mode=True,
+                ),
+                allowed_policies=state.allowed_policies,
+                citations=citations,
+                temperature=0.0,
+                max_tokens=max_tokens,
+            )
+            state.llm_calls += regen.llm_calls
+            final_cascade = regen
+            state.flags.extractive_fallback = regen.extractive_fallback
+            ver_res = self.verifier.verify(
+                regen.text, [sc.chunk for sc in state.relevant_chunks], citations
+            )
+            if regen.extractive_fallback:
+                ver_res.abstained = False
+                ver_res.final_answer = regen.text
         if ver_res.abstained:
             state.flags.degraded = True
         if not live_stream and ver_res.final_answer:

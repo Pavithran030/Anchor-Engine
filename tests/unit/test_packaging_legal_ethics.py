@@ -26,7 +26,9 @@ from anchor.security.auth import AuthManager
 
 @pytest.mark.unit
 def test_public_package_exports_and_py_typed() -> None:
-    assert __version__ == "0.1.0"
+    import importlib.metadata
+
+    assert __version__ == importlib.metadata.version("anchor-rag")
     assert hasattr(anchor, "AnchorEngine")
     assert hasattr(anchor, "AnchorClient")
     assert hasattr(anchor, "AsyncAnchorClient")
