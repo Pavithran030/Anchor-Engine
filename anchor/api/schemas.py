@@ -8,6 +8,8 @@ from pydantic import BaseModel, Field
 
 from anchor.core.models import ACL, DataPolicy, GraderFailurePolicy
 
+MetaScalar = str | int | float | bool | None
+MetadataFilter = dict[str, MetaScalar | list[str | int | float | bool]]
 CollectionId = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")]
 SourceType = Literal["push", "web", "filesystem", "git", "sql_table"]
 
@@ -32,10 +34,16 @@ class RollbackRequest(BaseModel):
 class IngestDocumentRequest(BaseModel):
     collection_id: CollectionId = "default"
     document_id: str | None = Field(default=None, min_length=1, max_length=256)
-    source_uri: str = Field(default="api://inline", min_length=1, max_length=2048)
+    source_uri: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=2048,
+        description="Stable source identifier; re-ingesting the same source replaces the document. "
+        "When omitted (and no document_id is given) every request creates a new document.",
+    )
     display_name: str = Field(default="Untitled", min_length=1, max_length=512)
     public_url: str | None = Field(default=None, max_length=2048)
-    content: str = Field(min_length=1)
+    content: str = Field(min_length=1, pattern=r"\S")
     mime_type: str | None = Field(default=None, max_length=255)
     metadata: dict[str, Any] = Field(default_factory=dict)
     acl: ACL = Field(default_factory=ACL)
@@ -56,7 +64,7 @@ class SearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=8000)
     collection_id: CollectionId = "default"
     top_k: int | None = Field(default=None, ge=1, le=100)
-    metadata_filter: dict[str, Any] | None = Field(default=None, max_length=32)
+    metadata_filter: MetadataFilter | None = Field(default=None, max_length=32)
 
 
 class ConversationTurn(BaseModel):
@@ -67,7 +75,7 @@ class ConversationTurn(BaseModel):
 class AnswerRequest(BaseModel):
     query: str = Field(min_length=1, max_length=8000)
     collection_id: CollectionId = "default"
-    metadata_filter: dict[str, Any] | None = Field(default=None, max_length=32)
+    metadata_filter: MetadataFilter | None = Field(default=None, max_length=32)
     conversation_history: list[ConversationTurn] | None = Field(default=None, max_length=50)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     max_tokens: int = Field(default=1024, ge=16, le=16384)
@@ -91,7 +99,7 @@ class OpenAIChatRequest(BaseModel):
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     max_tokens: int = Field(default=1024, ge=16, le=16384)
     collection_id: CollectionId = "default"
-    metadata_filter: dict[str, Any] | None = Field(default=None, max_length=32)
+    metadata_filter: MetadataFilter | None = Field(default=None, max_length=32)
 
 
 class EvalRunRequest(BaseModel):

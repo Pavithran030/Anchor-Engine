@@ -194,7 +194,9 @@ class EmbeddedCacheBackend:
                     conn.rollback()
                     raise
 
-            return await asyncio.to_thread(_go)
+            from anchor.store.embedded import _run_to_completion
+
+            return await _run_to_completion(_go)
 
     async def get_exact(self, scope_key: str, normalized_query: str) -> dict[str, Any] | None:
         def _q(conn: sqlite3.Connection) -> dict[str, Any] | None:

@@ -18,6 +18,7 @@ from typing import Any
 
 import openpyxl
 from defusedxml import ElementTree as DefusedET
+from lxml import etree
 from lxml import html as lxml_html
 from pptx import Presentation
 from pypdf import PdfReader, PdfWriter
@@ -335,7 +336,13 @@ def parse_markdown_text(text: str) -> ParsedDocument:
 
 def parse_html_text(text: str) -> ParsedDocument:
     """Parse HTML stripping scripts/nav and preserving headings and intact tables."""
-    tree = lxml_html.fromstring(text or "<html></html>")
+    if not text or not text.strip():
+        return ParsedDocument(segments=[], mime_type="text/html", parser_tier_used="html")
+    try:
+        # Parse bytes so XHTML documents with an <?xml encoding=...?> declaration are accepted.
+        tree = lxml_html.fromstring(text.encode("utf-8"))
+    except (etree.ParserError, ValueError):
+        return ParsedDocument(segments=[], mime_type="text/html", parser_tier_used="html")
     for bad_tag in tree.xpath("//script|//style|//noscript|//nav|//footer"):
         parent = bad_tag.getparent()
         if parent is not None:
@@ -378,7 +385,9 @@ def parse_html_text(text: str) -> ParsedDocument:
                 )
         elif tag in {"p", "li", "blockquote", "pre"}:
             # Skip elements nested inside a table already extracted
-            if any(anc.tag == "table" for anc in elem.iterancestors()):
+            if any(
+                anc.tag in {"table", "p", "li", "blockquote", "pre"} for anc in elem.iterancestors()
+            ):
                 continue
             txt = " ".join(elem.itertext()).strip()
             if txt:

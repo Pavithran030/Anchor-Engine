@@ -15,7 +15,7 @@ from asyncer import asyncify
 from anchor.core.config import EmbedderConfig
 from anchor.core.errors import AnchorError, ProviderError
 
-_WORD_RE = re.compile(r"[a-z0-9_]+")
+_WORD_RE = re.compile(r"\w+")
 
 
 class HashDenseEmbedder:
@@ -35,7 +35,7 @@ class HashDenseEmbedder:
 
     def _encode_one(self, text: str) -> list[float]:
         vec = np.zeros(self._dimension, dtype=np.float32)
-        words = _WORD_RE.findall(text.lower())
+        words = _WORD_RE.findall(text.casefold())
         if not words:
             return vec.tolist()
 

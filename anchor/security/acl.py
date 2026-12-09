@@ -62,6 +62,24 @@ def compile_sqlite_acl_where(
     return "(" + " OR ".join(clauses) + ")", params
 
 
+_FILTER_SCALARS = (str, int, float, bool)
+
+
+def validate_metadata_filter(metadata_filter: dict[str, Any] | None) -> None:
+    """Reject filter keys/values that cannot be compiled to a safe equality/membership test."""
+    for key, value in (metadata_filter or {}).items():
+        if not isinstance(key, str) or not _SAFE_META_KEY.match(key):
+            raise ValidationError(f"Unsupported metadata filter key: {key!r}")
+        values = value if isinstance(value, list) else [value]
+        for v in values:
+            if v is None and not isinstance(value, list):
+                continue
+            if not isinstance(v, _FILTER_SCALARS):
+                raise ValidationError(
+                    f"Metadata filter value for {key!r} must be a scalar or a list of scalars"
+                )
+
+
 def compile_sqlite_metadata_where(
     metadata_filter: dict[str, Any] | None,
     alias: str = "c",
@@ -69,6 +87,7 @@ def compile_sqlite_metadata_where(
     """Compile validated, parameterized SQLite metadata equality/membership predicates."""
     if not metadata_filter:
         return "1=1", []
+    validate_metadata_filter(metadata_filter)
 
     clauses: list[str] = []
     params: list[Any] = []
@@ -97,6 +116,7 @@ def matches_metadata_filter(metadata: dict[str, Any], metadata_filter: dict[str,
     """Evaluate a metadata filter dictionary in memory (used by InMemoryStore & defense check)."""
     if not metadata_filter:
         return True
+    validate_metadata_filter(metadata_filter)
     for key, expected in metadata_filter.items():
         actual = metadata.get(key)
         if isinstance(expected, list):

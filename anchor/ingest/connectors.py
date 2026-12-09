@@ -351,7 +351,11 @@ class WebCrawlerConnector:
                         source_uri=safe_url,
                         display_name=parsed.path.strip("/") or parsed.netloc,
                         public_url=safe_url,
-                        content=resp.text,
+                        content=(
+                            resp.text
+                            if ctype.startswith("text/") or ctype.endswith(("json", "xml"))
+                            else resp.content
+                        ),
                         mime_type=ctype,
                         metadata={
                             "source_type": "web",

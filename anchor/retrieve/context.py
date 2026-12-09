@@ -103,10 +103,16 @@ class ContextBuilder:
             if chunk.page is not None:
                 header_parts.append(f"Page {chunk.page}")
 
-            block = f"[{ ' | '.join(header_parts) }]\n{body_text}"
+            header = "[" + " | ".join(header_parts) + "]\n"
+            remaining = self.token_budget - tokens_used - self._estimate_tokens(header)
+            if remaining < 32:
+                doc_num -= 1
+                continue
+            if self._estimate_tokens(body_text) > remaining:
+                # Truncate an oversized block (large parent / intact table) to the remaining budget.
+                body_text = body_text[: remaining * 4].rstrip() + " …"
+            block = header + body_text
             est = self._estimate_tokens(block)
-            if blocks and (tokens_used + est > self.token_budget):
-                break
 
             blocks.append(block)
             tokens_used += est

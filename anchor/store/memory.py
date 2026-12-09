@@ -24,11 +24,11 @@ from anchor.core.models import (
 from anchor.security.acl import is_principal_authorized, matches_metadata_filter
 from anchor.store._utils import compute_collection_fingerprint, cosine_similarity_batch
 
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+_TOKEN_RE = re.compile(r"\w+")
 
 
 def _tokenize(text: str) -> list[str]:
-    return _TOKEN_RE.findall(text.lower())
+    return _TOKEN_RE.findall(text.casefold())
 
 
 class InMemoryStore:
@@ -487,9 +487,9 @@ class InMemoryStore:
                 require_acl=require_acl,
                 generation_id=generation_id,
             )
-            if c.embedding is not None
+            if c.embedding is not None and len(c.embedding) == len(query_embedding)
         ]
-        if not candidates:
+        if not candidates or not any(query_embedding):
             return []
         vecs = [np.asarray(c.embedding, dtype=np.float32) for c in candidates]
         sims = cosine_similarity_batch(query_embedding, vecs)
@@ -549,6 +549,7 @@ class InMemoryStore:
                 and gid == generation_id
                 and chunk.document_id == document_id
                 and chunk.position in pos_set
+                and not chunk.is_parent
             ):
                 if require_acl and not is_principal_authorized(principal, chunk.acl, tenant_id=tenant_id):
                     continue

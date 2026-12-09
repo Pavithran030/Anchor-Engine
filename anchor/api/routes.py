@@ -302,7 +302,9 @@ async def ingest_document(
         document_id=req.document_id,
         tenant_id=principal.tenant_id,
         collection_id=req.collection_id,
-        source_uri=req.source_uri,
+        # Without an explicit source/document id each request is a new document; a shared
+        # default would make unrelated inline ingests overwrite each other.
+        source_uri=req.source_uri or f"api://inline/{principal.user_id}/{new_id('src')}",
         display_name=req.display_name,
         public_url=req.public_url,
         content=req.content,
