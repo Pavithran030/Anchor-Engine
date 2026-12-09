@@ -23,6 +23,8 @@ from lxml import html as lxml_html
 from pptx import Presentation
 from pypdf import PdfReader, PdfWriter
 
+from anchor.core.errors import IngestionError
+
 OCRCallable = Callable[[bytes, int], str]
 RenderPageCallable = Callable[[bytes, int, int], bytes]
 
@@ -82,6 +84,15 @@ def _parse_pdf_pypdf(
     segments: list[ParsedSegment] = []
     tiers_used: set[str] = set()
     reader = PdfReader(io.BytesIO(data))
+    if reader.is_encrypted:
+        # Many "protected" PDFs only carry an owner password; an empty user password opens them.
+        try:
+            if not reader.decrypt(""):
+                raise IngestionError("PDF is password-protected")
+        except IngestionError:
+            raise
+        except Exception as exc:
+            raise IngestionError("PDF is password-protected or uses unsupported encryption") from exc
 
     for page_idx, page in enumerate(reader.pages, start=1):
         page_text = ""
@@ -437,8 +448,6 @@ def ensure_safe_zip_container(data: bytes) -> None:
     Declared uncompressed sizes are trustworthy upper bounds because ``zipfile`` refuses to
     inflate more bytes than an entry declares (and verifies CRCs).
     """
-    from anchor.core.errors import IngestionError
-
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
             infos = zf.infolist()

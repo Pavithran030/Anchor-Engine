@@ -16,6 +16,7 @@ from anchor.core.config import EmbedderConfig
 from anchor.core.errors import AnchorError, ProviderError
 
 _WORD_RE = re.compile(r"\w+")
+_GEMINI_MAX_BATCH = 100
 
 
 class HashDenseEmbedder:
@@ -273,22 +274,30 @@ class GeminiEmbedder:
             }
             for text in texts
         ]
+        out: list[list[float]] = []
         async with httpx.AsyncClient(timeout=self.timeout_s, transport=self._transport) as client:
-            resp = await client.post(url, headers=headers, json={"requests": requests_payload})
-            if resp.status_code >= 400:
-                raise ProviderError(
-                    f"Gemini embed returned {resp.status_code}",
-                    provider_name="gemini",
-                    status_code=resp.status_code,
-                    retryable=resp.status_code in {429, 500, 502, 503, 504},
-                )
-            embeddings = resp.json().get("embeddings", [])
-            out: list[list[float]] = []
-            for item in embeddings:
-                vec = np.asarray(item.get("values", []), dtype=np.float32)
-                norm = max(float(np.linalg.norm(vec)), 1e-9)
-                out.append((vec / norm).tolist())
-            return out
+            # batchEmbedContents accepts at most 100 requests per call.
+            for start in range(0, len(requests_payload), _GEMINI_MAX_BATCH):
+                batch = requests_payload[start : start + _GEMINI_MAX_BATCH]
+                resp = await client.post(url, headers=headers, json={"requests": batch})
+                if resp.status_code >= 400:
+                    raise ProviderError(
+                        f"Gemini embed returned {resp.status_code}",
+                        provider_name="gemini",
+                        status_code=resp.status_code,
+                        retryable=resp.status_code in {429, 500, 502, 503, 504},
+                    )
+                embeddings = resp.json().get("embeddings", [])
+                if len(embeddings) != len(batch):
+                    raise ProviderError(
+                        f"Gemini returned {len(embeddings)} embeddings for {len(batch)} inputs",
+                        provider_name="gemini",
+                    )
+                for item in embeddings:
+                    vec = np.asarray(item.get("values", []), dtype=np.float32)
+                    norm = max(float(np.linalg.norm(vec)), 1e-9)
+                    out.append((vec / norm).tolist())
+        return out
 
     async def embed_query(self, query: str) -> list[float]:
         vecs = await self.embed_documents([query])
