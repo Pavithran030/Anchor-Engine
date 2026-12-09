@@ -14,11 +14,13 @@ from anchor.core.config import RerankerConfig
 from anchor.core.errors import AnchorError, ProviderError
 from anchor.core.models import ScoredChunk
 
-_TOKEN_RE = re.compile(r"[a-z0-9_]+")
+_TOKEN_RE = re.compile(r"\w+")
 
 
 def calibrate_logit_score(raw_score: float, *, scale: float = 1.0, bias: float = 0.0) -> float:
     """Calibrate an unbounded logit/relevance score onto [0.0, 1.0] via sigmoid."""
+    if not math.isfinite(raw_score):
+        return 0.0
     z = max(-30.0, min(30.0, scale * raw_score + bias))
     return float(1.0 / (1.0 + math.exp(-z)))
 
@@ -35,8 +37,8 @@ class LexicalCrossEncoderReranker:
         return self._model_name
 
     def _score_pair(self, query: str, candidate: ScoredChunk) -> float:
-        q_tokens = _TOKEN_RE.findall(query.lower())
-        d_text = candidate.chunk.searchable_text.lower()
+        q_tokens = _TOKEN_RE.findall(query.casefold())
+        d_text = candidate.chunk.searchable_text.casefold()
         d_tokens = _TOKEN_RE.findall(d_text)
         if not q_tokens or not d_tokens:
             return 0.0
@@ -197,7 +199,7 @@ class HostedReranker:
             idx = int(item["index"])
             score = float(item["relevance_score"])
             cand = candidates[idx]
-            cal = max(0.0, min(1.0, score))
+            cal = max(0.0, min(1.0, score)) if math.isfinite(score) else 0.0
             out.append(
                 cand.model_copy(
                     update={

@@ -18,7 +18,7 @@ from typing import Any
 from anchor.core.errors import AnchorError
 from anchor.core.errors import ValidationError as AnchorValidationError
 from anchor.core.models import ChunkRecord, DocumentRecord, Principal, ScoredChunk
-from anchor.security.acl import _SAFE_META_KEY, is_principal_authorized
+from anchor.security.acl import _SAFE_META_KEY, is_principal_authorized, validate_metadata_filter
 from anchor.store.embedded import EmbeddedStore
 
 _POINT_NAMESPACE = uuid.UUID("6f1d3c2e-8a4b-4f7e-9c1d-2b5a7e9f0c11")
@@ -49,6 +49,7 @@ def build_qdrant_acl_filter_dict(
         if principal.roles:
             should.append({"key": "allowed_roles", "match": {"any": sorted(set(principal.roles))}})
         must.append({"should": should})
+    validate_metadata_filter(metadata_filter)
     for key, value in sorted((metadata_filter or {}).items()):
         if not _SAFE_META_KEY.match(key):
             raise AnchorValidationError(f"Unsupported metadata filter key: {key!r}")

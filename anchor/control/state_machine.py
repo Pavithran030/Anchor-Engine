@@ -326,7 +326,7 @@ class CRAGController:
             if decision.lane in ("complex", "agentic")
             else self.config.retrieval.lanes.simple
         )
-        max_rewrites = lane_cfg.max_rewrites if decision.lane in ("complex", "agentic") else 0
+        max_rewrites = lane_cfg.max_rewrites
         require_acl = self.config.security.acl == "required"
         has_llm = bool(self.cascade._eligible_providers(allowed_policies))
 
@@ -365,7 +365,9 @@ class CRAGController:
 
             with self.traces.span(trace_id, "confidence_gate", {"top_score": round(top_score, 4), "tau": tau}) as detail:
                 bypass_grader = bool(hits) and (
-                    lane_cfg.grading == "none" or top_score >= tau or not has_llm
+                    lane_cfg.grading == "none"
+                    or not has_llm
+                    or (lane_cfg.grading != "always" and top_score >= tau)
                 )
                 detail["bypassed"] = bypass_grader
 

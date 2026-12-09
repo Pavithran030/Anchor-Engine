@@ -1,6 +1,20 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.1 (2026-12-09)
+
+Fixes from a full parallel code review of 0.1.0.
+
+- **API:** inline `POST /v1/documents` calls without `document_id`/`source_uri` no longer share one document id (they silently overwrote each other); whitespace-only content is rejected; nested `metadata_filter` values return 422 instead of 500.
+- **Generation:** empty LLM answers (safety blocks, exhausted token budget) are treated as provider failures, never as verified answers, and are never cached. OpenAI/Azure streams with empty `choices` chunks no longer abort; Ollama mid-stream errors are surfaced; Anthropic temperature is clamped to its 0–1 range.
+- **CRAG loop:** `grading: always` now always grades; `max_rewrites` is honoured for every lane; agentic decomposition splits multi-part questions.
+- **Retrieval:** Unicode (accented, Cyrillic, CJK) queries work for BM25, the hash embedder and the lexical reranker; NaN rerank scores rank last; the context builder truncates oversized blocks to the token budget.
+- **Ingestion:** empty, comment-only and XHTML pages parse cleanly; nested HTML blocks are no longer indexed twice; crawled PDFs/Office files keep their binary bytes.
+- **Stores:** SQLite work is cancellation-safe (a cancelled request can no longer leak a half-finished transaction to the next one); `close()` waits for in-flight reads; memory-store sibling and dense-search behaviour now match the other adapters; pgvector queries with a mismatched dimension return no hits instead of an error.
+- **Jobs:** claiming is atomic across processes, and only stale `running` jobs are reclaimed on start-up.
+- **Eval:** retrieval metrics rank documents rather than duplicate chunks (nDCG can no longer exceed 1).
+
+
+## 0.1.0 (2026-12-08)
 
 First public release, published on PyPI as **`anchor-rag`** (the name `anchor-engine` belongs to an unrelated project). The import package and CLI are still `anchor`.
 
