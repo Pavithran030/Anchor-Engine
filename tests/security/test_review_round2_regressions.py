@@ -112,3 +112,57 @@ def test_agentic_splits_multi_part_questions() -> None:
 
 def test_ndcg_never_exceeds_one_with_duplicate_documents() -> None:
     assert ndcg_at_k({"A"}, list(dict.fromkeys(["A", "A", "A", "B"])), 10) <= 1.0
+
+
+def test_router_keeps_simple_questions_simple() -> None:
+    from anchor.retrieve.router import AdaptiveQueryRouter
+
+    assert AdaptiveQueryRouter().route("Can I upload multiple files?").lane != "complex"
+
+
+async def test_gemini_embeddings_are_batched_by_100() -> None:
+    import httpx
+
+    from anchor.retrieve.embedders import GeminiEmbedder
+
+    sizes: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        reqs = json.loads(request.content)["requests"]
+        sizes.append(len(reqs))
+        return httpx.Response(200, json={"embeddings": [{"values": [1.0, 0.0]} for _ in reqs]})
+
+    emb = GeminiEmbedder(api_key="k", dimension=2, transport=httpx.MockTransport(handler))
+    vecs = await emb.embed_documents([f"t{i}" for i in range(250)])
+    assert len(vecs) == 250 and sizes == [100, 100, 50]
+
+
+async def test_streaming_regenerates_unsupported_answers_like_run() -> None:
+    from anchor.sdk.engine import AnchorEngine
+
+    calls = {"n": 0}
+
+    def handler(messages: list[dict[str, str]], **_: object) -> str:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return "Unicorns govern the moon colony since 1802 according to sources."
+        return "Deployments use blue green releases with automated rollback [Document 1]."
+
+    cfg = PipelineConfig()
+    cfg.store.backend = "memory"
+    cfg.generation.verify.on_unsupported = "regenerate"
+    provider = StaticTestProvider(name="p", policy="local", handler=handler)
+    async with AnchorEngine(config=cfg, providers=[provider]) as engine:
+        await engine.ingest_text(
+            "Deployments use blue green releases with automated rollback.",
+            display_name="ops.md",
+            visibility="public",
+        )
+        events = [
+            e async for e in engine.stream_answer("How do deployments release?", principal=Principal(user_id="u"))
+        ]
+    done = next(d for ev, d in events if ev == "done")
+    assert "Unicorns" not in done["answer"]
+    assert done["verified"] is True
