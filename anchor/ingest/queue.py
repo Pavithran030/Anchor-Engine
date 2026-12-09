@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -15,8 +15,9 @@ from anchor.core.models import JobRecord, new_id, utc_now
 class SQLitePersistentJobQueue:
     """SQLite WAL-backed job queue supporting retries, dead-lettering, and idempotency."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, *, stale_after_s: float = 900.0) -> None:
         self.db_path = Path(db_path)
+        self.stale_after_s = stale_after_s
         self._conn: sqlite3.Connection | None = None
         self._lock = asyncio.Lock()
 
@@ -64,9 +65,13 @@ class SQLitePersistentJobQueue:
                 """
             )
             # Jobs left 'running' by a crashed process are returned to the queue.
+            # Only jobs idle for longer than the stale threshold are reclaimed, so a live worker
+            # in another process sharing this database keeps its in-flight jobs.
+            stale_before = (utc_now() - timedelta(seconds=self.stale_after_s)).isoformat()
             self._conn.execute(
-                "UPDATE jobs SET status = 'pending', updated_at = ? WHERE status = 'running'",
-                (utc_now().isoformat(),),
+                "UPDATE jobs SET status = 'pending', updated_at = ? "
+                "WHERE status = 'running' AND updated_at < ?",
+                (utc_now().isoformat(), stale_before),
             )
             self._conn.commit()
 
@@ -157,12 +162,14 @@ class SQLitePersistentJobQueue:
             if row is None:
                 return None
             now = utc_now().isoformat()
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = ? "
                 "WHERE job_id = ? AND status = 'pending'",
                 (now, row["job_id"]),
             )
             conn.commit()
+            if cur.rowcount == 0:
+                return None  # another process claimed it first
             claimed = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (row["job_id"],)).fetchone()
             assert claimed is not None
             return self._row_to_job(claimed)

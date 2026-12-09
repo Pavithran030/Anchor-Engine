@@ -34,11 +34,11 @@ from anchor.core.models import (
     new_id,
     utc_now,
 )
-from anchor.security.acl import is_principal_authorized
+from anchor.security.acl import is_principal_authorized, validate_metadata_filter
 from anchor.store._utils import compute_collection_fingerprint
 
 _EMPTY_FP = compute_collection_fingerprint([])
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+_TOKEN_RE = re.compile(r"\w+")
 _SAFE_META_KEY = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 _CHUNK_COLUMNS = (
@@ -71,6 +71,7 @@ def build_postgres_metadata_sql(
     """Compile a validated metadata equality / membership filter over ``metadata_json``."""
     if not metadata_filter:
         return "TRUE", []
+    validate_metadata_filter(metadata_filter)
     clauses: list[str] = []
     params: list[Any] = []
     for key, value in sorted(metadata_filter.items()):
@@ -95,7 +96,7 @@ def build_postgres_metadata_sql(
 def build_tsquery(query: str) -> str:
     """OR-combined, injection-safe tsquery text (alphanumeric lexemes only)."""
     seen: list[str] = []
-    for tok in _TOKEN_RE.findall(query.lower()):
+    for tok in _TOKEN_RE.findall(query.casefold()):
         if tok not in seen:
             seen.append(tok)
         if len(seen) >= 24:
@@ -914,7 +915,9 @@ class PostgresPgvectorStore:
         require_acl: bool = True,
         generation_id: str | None = None,
     ) -> list[ScoredChunk]:
-        if not query_embedding:
+        if not query_embedding or (
+            self.has_pgvector and len(query_embedding) != self.embedding_dim
+        ):
             return []
         acl_sql, acl_params = build_postgres_acl_sql(principal, alias="c", require_acl=require_acl)
         meta_sql, meta_params = build_postgres_metadata_sql(metadata_filter, alias="c")

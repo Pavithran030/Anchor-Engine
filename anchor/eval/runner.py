@@ -130,7 +130,8 @@ async def evaluate_engine(
             item.question, principal=principal, collection_id=collection_id
         )
 
-        retrieved_docs = [r.chunk.document_id for r in search_res.results]
+        # Several chunks can come from one document: rank documents, not chunks.
+        retrieved_docs = list(dict.fromkeys(r.chunk.document_id for r in search_res.results))
         rel_docs = set(item.relevant_doc_ids)
 
         if not item.unanswerable and rel_docs:

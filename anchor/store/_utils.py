@@ -12,7 +12,7 @@ import numpy as np
 
 from anchor.core.models import ACL
 
-_FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+_FTS_TOKEN_RE = re.compile(r"\w+")
 
 
 def pack_embedding(vec: list[float] | None) -> bytes | None:
@@ -68,7 +68,7 @@ def cosine_similarity_batch(query_vec: list[float], candidate_vecs: list[np.ndar
 
 def build_fts5_match_query(query: str) -> str:
     """Convert raw user query into a safe SQLite FTS5 MATCH expression."""
-    tokens = _FTS_TOKEN_RE.findall(query.lower())
+    tokens = _FTS_TOKEN_RE.findall(query.casefold())
     # Deduplicate preserving order to keep query bounded
     seen: set[str] = set()
     unique: list[str] = []

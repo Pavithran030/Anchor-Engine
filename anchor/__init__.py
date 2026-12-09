@@ -6,7 +6,7 @@ ACL-in-query security, PII/injection gates, and automatic .env LLM routing.
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 from anchor.core.config import PipelineConfig, load_anchor_env, load_pipeline_config
 from anchor.core.models import (

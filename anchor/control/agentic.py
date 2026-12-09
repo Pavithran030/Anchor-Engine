@@ -31,7 +31,7 @@ class AgenticRunner:
     def _decompose_query(query: str) -> list[str]:
         parts = [
             p.strip(" .?!")
-            for p in re.split(r"\b(?:and\s+also|versus|vs\.?|;|\?)\b", query, flags=re.I)
+            for p in re.split(r"\s*(?:\band\s+also\b|\bversus\b|\bvs\.?(?=\s)|;|\?)\s*", query, flags=re.I)
             if len(p.strip()) > 6
         ]
         unique: list[str] = []

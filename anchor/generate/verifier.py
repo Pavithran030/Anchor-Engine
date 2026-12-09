@@ -61,7 +61,10 @@ class ClaimCitationVerifier:
         chunks: list[ChunkRecord],
         citations: list[Citation],
     ) -> VerificationResult:
-        if self.config.mode == "off" or not answer.strip():
+        if not answer.strip():
+            # An empty generation (safety block, token budget exhausted) is never "verified".
+            return VerificationResult(verified=False, warnings=["empty_answer"], final_answer=answer)
+        if self.config.mode == "off":
             return VerificationResult(verified=True, final_answer=answer)
 
         # Build lookup from Document N -> combined supporting text (chunk + excerpt)

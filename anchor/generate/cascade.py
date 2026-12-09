@@ -175,6 +175,12 @@ class ProviderCascade:
                     )
                     breaker.record_success()
                     text = strip_reasoning_tags(raw) if self.config.strip_reasoning_tags else raw
+                    if not text.strip():
+                        raise ProviderError(
+                            f"{provider.name} returned an empty answer",
+                            provider_name=provider.name,
+                            retryable=True,
+                        )
                     text, _ = sanitize_output_text(text)
                     return CascadeResult(
                         text=text,
@@ -265,6 +271,10 @@ class ProviderCascade:
                     emitted_any = True
                     collected.append(tail)
                     yield tail, None
+                if not "".join(collected).strip():
+                    raise ProviderError(
+                        f"{provider.name} streamed an empty answer", provider_name=provider.name
+                    )
                 breaker.record_success()
                 yield "", CascadeResult(
                     text="".join(collected).strip(),
