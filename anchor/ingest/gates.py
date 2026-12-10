@@ -25,6 +25,7 @@ class QualityGateReport:
     injection_findings: int = 0
     deduped_segments: int = 0
     warnings: list[str] = field(default_factory=list)
+    display_name: str = ""
 
 
 def detect_language_simple(text: str) -> str:
@@ -47,6 +48,7 @@ def apply_quality_gates(
     config: IngestionConfig,
     *,
     raw_size_bytes: int = 0,
+    display_name: str = "",
 ) -> tuple[ParsedDocument, QualityGateReport]:
     """Enforce size limits, deduplicate identical segments, detect language, PII, and injections."""
     if raw_size_bytes > config.max_file_bytes:
@@ -58,8 +60,7 @@ def apply_quality_gates(
     seen_hashes: set[str] = set()
     cleaned_segments = []
 
-    for seg in parsed_doc.segments:
-        text = seg.text
+    def clean(text: str) -> str:
         if config.injection_mode != "off":
             inj = scan_prompt_injection(text)
             if inj:
@@ -81,6 +82,12 @@ def apply_quality_gates(
                 if config.pii_mode == "redact":
                     text = redact_pii(text)
 
+        return text
+
+    report.display_name = clean(display_name)
+    for seg in parsed_doc.segments:
+        text = clean(seg.text)
+        seg.section_path = clean(seg.section_path)
         norm_hash = hashlib.sha256(" ".join(text.split()).encode("utf-8")).hexdigest()
         if norm_hash in seen_hashes:
             report.deduped_segments += 1

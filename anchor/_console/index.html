@@ -21,7 +21,7 @@
         <button class="nav-btn active" data-view="workbench">Query Workbench</button>
         <button class="nav-btn" data-view="collections">Collections &amp; Docs</button>
         <button class="nav-btn" data-view="eval">Eval &amp; AutoTune</button>
-        <button class="nav-btn" data-view="audit">Audit &amp; Traces</button>
+        <button class="nav-btn" data-view="audit">Audit Log</button>
       </nav>
 
       <section class="panel compact identity-box">
@@ -171,18 +171,18 @@
         </div>
       </section>
 
-      <!-- View 4: Audit & Traces -->
+      <!-- View 4: Audit Log -->
       <section id="view-audit" class="view">
         <div class="panel">
           <div class="panel-head">
-            <h2>Admin Audit Log &amp; Recent Traces</h2>
+            <h2>Admin Audit Log</h2>
             <div class="inline-group">
               <input id="adminKeyInput" type="password" placeholder="X-Admin-Key" autocomplete="off" />
-              <button id="loadAuditBtn" class="btn btn-secondary" type="button">Load Audit &amp; Traces</button>
+              <button id="loadAuditBtn" class="btn btn-secondary" type="button">Load Audit Log</button>
             </div>
           </div>
           <div id="auditOutput" class="table-wrap">
-            <div class="empty-hint">Enter the configured Admin Key (if enabled) and click Load Audit &amp; Traces.</div>
+            <div class="empty-hint">Enter the configured Admin Key and click Load Audit Log.</div>
           </div>
         </div>
       </section>

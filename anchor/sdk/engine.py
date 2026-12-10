@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-import time
+import asyncio
+import hashlib
+import json
 from collections import OrderedDict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing, asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +23,7 @@ from anchor.core.models import (
     AuditEvent,
     CollectionInfo,
     DocumentInput,
+    DocumentRevision,
     JobRecord,
     Principal,
     SearchResponse,
@@ -177,6 +182,11 @@ class AnchorEngine:
             traces=self.traces,
         )
         self._eval_runs: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._lifecycle_lock = asyncio.Lock()
+        self._source_lock = asyncio.Lock()
+        self._retention = asyncio.Condition()
+        self._readers: dict[tuple[str, str], int] = {}
+        self._purging: set[tuple[str, str]] = set()
         self._initialized = False
         self._warmed_up = False
 
@@ -188,10 +198,8 @@ class AnchorEngine:
         ]
         if not self.config.generation.auto_detect_env:
             return explicit
-        names = {p.name for p in explicit}
-        for discovered in auto_discover_providers():
-            if discovered.name not in names:
-                explicit.append(discovered)
+        excluded = {value for spec in self.config.generation.providers for value in (spec.name, spec.type)}
+        explicit.extend(auto_discover_providers(exclude=excluded))
         return explicit
 
     def _contextualizer_llm(self) -> LLMProvider | None:
@@ -213,6 +221,14 @@ class AnchorEngine:
 
     async def initialize(self, *, warmup: bool = True) -> None:
         """Initialize backing stores and optionally warm embedding/reranker models."""
+        async with self._lifecycle_lock:
+            try:
+                await self._initialize(warmup)
+            except BaseException:
+                await self._close()
+                raise
+
+    async def _initialize(self, warmup: bool) -> None:
         if not self._initialized:
             await self.store.initialize()
             if hasattr(self._cache_backend, "initialize"):
@@ -227,10 +243,17 @@ class AnchorEngine:
 
     async def warmup(self) -> None:
         """Warm embedder and reranker at startup to remove cold-start query latency."""
-        await self.embedder.embed_query("anchor warmup check")
+        if self.config.retrieval.embedder.provider in {"local", "sentence_transformers"} or "trusted-cloud" in self.config.security.allowed_provider_policies:
+            vector = await self.embedder.embed_query("anchor warmup check")
+            if len(vector) != self.embedder.dimension:
+                raise ValidationError("Embedder warmup returned an unexpected dimension")
         self._warmed_up = True
 
     async def close(self) -> None:
+        async with self._lifecycle_lock:
+            await self._close()
+
+    async def _close(self) -> None:
         await self.jobs.close()
         if hasattr(self.audit_logger, "close"):
             await self.audit_logger.close()
@@ -246,9 +269,14 @@ class AnchorEngine:
 
     # ------------------------------------------------------------------ ingestion
 
-    async def ingest(self, document: DocumentInput) -> IngestResult:
+    async def ingest(
+        self, document: DocumentInput, *, expected_owner: str | None = None,
+        expected_revision: DocumentRevision | None = None,
+    ) -> IngestResult:
         await self._ensure_ready()
-        res = await self.ingestion.ingest_document(document)
+        res = await self.ingestion.ingest_document(
+            document, expected_owner=expected_owner, expected_revision=expected_revision,
+        )
         if res.chunks_written > 0:
             await self.cache.invalidate_collection(document.tenant_id, document.collection_id)
         return res
@@ -311,6 +339,7 @@ class AnchorEngine:
             if str(cfg.get("dsn", "")) not in set(policy.sql_dsns):
                 raise AuthorizationError("SQL DSN is not listed in security.sources.sql_dsns")
         elif source_type == "web":
+            cfg["respect_robots"] = True
             cfg["resolve_dns"] = True
             cfg["allow_http"] = bool(policy.allow_http)
             if policy.web_allowed_domains:
@@ -328,6 +357,7 @@ class AnchorEngine:
         tenant_id: str | None = None,
         collection_id: str | None = None,
         enforce_policy: bool = False,
+        source_id: str | None = None,
     ) -> list[IngestResult]:
         """Fetch documents from a connector and ingest them.
 
@@ -348,14 +378,36 @@ class AnchorEngine:
         target_tenant = str(cfg.get("tenant_id", "default"))
         target_collection = str(cfg.get("collection_id", self.config.collection))
         connector = get_connector(source_type)
-        docs = await connector.fetch_documents(cfg)
         results: list[IngestResult] = []
-        for doc in docs:
-            doc.tenant_id = target_tenant
-            doc.collection_id = target_collection
-            results.append(await self.ingestion.ingest_document(doc))
-        if any(r.chunks_written for r in results):
-            await self.cache.invalidate_collection(target_tenant, target_collection)
+        total_bytes = 0
+        removed = 0
+        try:
+            async for doc in connector.iter_documents(cfg):
+                total_bytes += len(doc.content.encode() if isinstance(doc.content, str) else doc.content)
+                if len(results) >= self.config.security.sources.max_sync_documents or total_bytes > self.config.security.sources.max_sync_bytes:
+                    raise ValidationError("Source exceeds configured synchronization budget")
+                if source_id is not None:
+                    key = json.dumps([target_tenant, target_collection, source_id, doc.document_id or doc.source_uri])
+                    doc.document_id = "srcdoc_" + hashlib.sha256(key.encode()).hexdigest()
+                    doc.metadata["registered_source_id"] = source_id
+                doc.tenant_id = target_tenant
+                doc.collection_id = target_collection
+                results.append(await self.ingestion.ingest_document(doc))
+            if source_id is not None and connector.reconciliation_complete:
+                present = {r.document_id for r in results}
+                cursor = 0
+                stale: list[str] = []
+                while batch := await self.store.list_documents(target_tenant, target_collection, limit=200, offset=cursor):
+                    for record in batch:
+                        stored_source = record.metadata.get("registered_source_id")
+                        if stored_source == source_id and record.document_id.startswith("srcdoc_") and record.document_id not in present:
+                            stale.append(record.document_id)
+                    cursor += len(batch)
+                for document_id in stale:
+                    removed += await self.store.delete_document(target_tenant, target_collection, document_id)
+        finally:
+            if removed or any(r.chunks_written for r in results):
+                await self.cache.invalidate_collection(target_tenant, target_collection)
         return results
 
     async def run_source_sync_job(
@@ -364,38 +416,117 @@ class AnchorEngine:
         tenant_id: str,
         source: dict[str, Any],
         enforce_policy: bool = True,
+        retry: JobRecord | None = None,
+        registered_only: bool = False,
     ) -> tuple[JobRecord, dict[str, Any]]:
         """Enqueue, claim, and execute a tracked source sync job."""
         await self._ensure_ready()
-        job = await self.jobs.enqueue(
+        registered_only = registered_only or "created_at" in source
+        job = retry or await self.jobs.enqueue(
             tenant_id=tenant_id,
             collection_id=source["collection_id"],
             job_type="source_sync",
-            idempotency_key=f"sync:{source['source_id']}:{time.time_ns()}",
-            payload={"source_id": source["source_id"]},
+            idempotency_key=new_id("sync"),
+            payload={"source_id": source["source_id"], "source_created_at": source.get("created_at"),
+                     "registration_id": source.get("registration_id")},
         )
         claimed = await self.jobs.claim(job.job_id)
-        if claimed is None:  # pragma: no cover - a fresh job is always pending
+        if claimed is None:
             raise ValidationError(f"Job {job.job_id} could not be claimed")
+
+        async def heartbeat() -> None:
+            while True:
+                await asyncio.sleep(self.jobs.stale_after_s / 3)
+                if not await self.jobs.renew_lease(job.job_id, claimed.attempts):
+                    raise ValidationError(f"Job {job.job_id} lost its lease")
+
+        async def synchronize() -> list[IngestResult]:
+            async with self._source_lock:
+                current = source
+                if registered_only:
+                    registered = await self.jobs.get_source(tenant_id, str(claimed.payload["source_id"]))
+                    if registered is None or registered["collection_id"] != claimed.collection_id:
+                        raise ValidationError("Source registration no longer matches this job")
+                    created_at = claimed.payload.get("source_created_at")
+                    registration_id = claimed.payload.get("registration_id")
+                    if registration_id is not None:
+                        same_registration = registered["registration_id"] == registration_id
+                    elif created_at is not None:
+                        same_registration = registered["created_at"] == created_at
+                    else:
+                        same_registration = datetime.fromisoformat(registered["created_at"]) <= claimed.created_at
+                    if not same_registration:
+                        raise ValidationError("Source registration no longer matches this job")
+                    current = registered
+                return await self.sync_source(
+                    source_type=current["source_type"],
+                    connector_config=current["config"],
+                    tenant_id=tenant_id,
+                    collection_id=current["collection_id"],
+                    enforce_policy=enforce_policy,
+                    source_id=current["source_id"],
+                )
+
+        lease = asyncio.create_task(heartbeat())
+        work = asyncio.create_task(synchronize())
         try:
-            results = await self.sync_source(
-                source_type=source["source_type"],
-                connector_config=source["config"],
-                tenant_id=tenant_id,
-                collection_id=source["collection_id"],
-                enforce_policy=enforce_policy,
-            )
+            await asyncio.wait((lease, work), return_when=asyncio.FIRST_COMPLETED)
+            if lease.done():
+                await lease
+            results = await work
         except Exception as exc:
-            failed = await self.jobs.mark_failed(job.job_id, f"{type(exc).__name__}: {exc}")
-            raise _JobFailed(failed or claimed, exc) from exc
+            failed = await self.jobs.mark_failed(job.job_id, "Source synchronization failed", attempt=claimed.attempts)
+            if failed is None:
+                raise ValidationError(f"Job {job.job_id} lost its lease") from exc
+            raise _JobFailed(failed, exc) from exc
+        finally:
+            lease.cancel()
+            if not work.done():
+                work.cancel()
+            await asyncio.gather(lease, work, return_exceptions=True)
         summary = {
             "documents_synced": len(results),
             "chunks_written": sum(r.chunks_written for r in results),
         }
-        done = await self.jobs.mark_completed(job.job_id, summary)
-        return done or claimed, summary
+        done = await self.jobs.mark_completed(job.job_id, summary, attempt=claimed.attempts)
+        if done is None:
+            raise ValidationError(f"Job {job.job_id} lost its lease")
+        return done, summary
+
+    async def register_source(
+        self, *, tenant_id: str, source_id: str, source_type: str, collection_id: str,
+        config: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Update a registered source between sync and erasure operations."""
+        await self._ensure_ready(warmup=False)
+        async with self._source_lock:
+            return await self.jobs.upsert_source(
+                tenant_id=tenant_id, source_id=source_id, source_type=source_type,
+                collection_id=collection_id, config=config,
+            )
+
+    async def delete_source(self, tenant_id: str, source_id: str) -> bool:
+        """Remove a registration after any in-progress sync has left the source lock."""
+        await self._ensure_ready(warmup=False)
+        async with self._source_lock:
+            return await self.jobs.delete_source(tenant_id, source_id)
 
     # ------------------------------------------------------------------ query plane
+
+    @asynccontextmanager
+    async def _query_retention(self, tenant_id: str, collection_id: str) -> AsyncIterator[None]:
+        key = (tenant_id, collection_id)
+        async with self._retention:
+            await self._retention.wait_for(lambda: key not in self._purging)
+            self._readers[key] = self._readers.get(key, 0) + 1
+        try:
+            yield
+        finally:
+            async with self._retention:
+                self._readers[key] -= 1
+                if not self._readers[key]:
+                    del self._readers[key]
+                    self._retention.notify_all()
 
     async def search(
         self,
@@ -408,13 +539,12 @@ class AnchorEngine:
     ) -> SearchResponse:
         await self._ensure_ready()
         caller = principal or Principal(tenant_id="default", user_id="local-user")
-        return await self.controller.search(
-            query=query,
-            principal=caller,
-            collection_id=collection_id or self.config.collection,
-            top_k=top_k,
-            metadata_filter=metadata_filter,
-        )
+        target = collection_id or self.config.collection
+        async with self._query_retention(caller.tenant_id, target):
+            return await self.controller.search(
+                query=query, principal=caller, collection_id=target, top_k=top_k,
+                metadata_filter=metadata_filter,
+            )
 
     async def answer(
         self,
@@ -429,15 +559,12 @@ class AnchorEngine:
     ) -> AnswerResponse:
         await self._ensure_ready()
         caller = principal or Principal(tenant_id="default", user_id="local-user")
-        return await self.controller.run(
-            query=query,
-            principal=caller,
-            collection_id=collection_id or self.config.collection,
-            metadata_filter=metadata_filter,
-            conversation_history=conversation_history,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
+        target = collection_id or self.config.collection
+        async with self._query_retention(caller.tenant_id, target):
+            return await self.controller.run(
+                query=query, principal=caller, collection_id=target, metadata_filter=metadata_filter,
+                conversation_history=conversation_history, temperature=temperature, max_tokens=max_tokens,
+            )
 
     async def stream_answer(
         self,
@@ -449,19 +576,16 @@ class AnchorEngine:
         conversation_history: list[dict[str, str]] | None = None,
         temperature: float = 0.0,
         max_tokens: int = 1024,
-    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+    ) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
         await self._ensure_ready()
         caller = principal or Principal(tenant_id="default", user_id="local-user")
-        async for ev, data in self.controller.stream(
-            query=query,
-            principal=caller,
-            collection_id=collection_id or self.config.collection,
-            metadata_filter=metadata_filter,
-            conversation_history=conversation_history,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        ):
-            yield ev, data
+        target = collection_id or self.config.collection
+        async with self._query_retention(caller.tenant_id, target), aclosing(self.controller.stream(
+            query=query, principal=caller, collection_id=target, metadata_filter=metadata_filter,
+            conversation_history=conversation_history, temperature=temperature, max_tokens=max_tokens,
+        )) as events:
+            async for ev, data in events:
+                yield ev, data
 
     # ------------------------------------------------------------------ lifecycle & privacy
 
@@ -472,11 +596,15 @@ class AnchorEngine:
         tenant_id: str = "default",
         collection_id: str | None = None,
         actor: str = "system",
+        expected_owner: str | None = None,
+        expected_revision: DocumentRevision | None = None,
     ) -> int:
         """Delete a document from every index generation and invalidate the collection cache."""
         await self._ensure_ready(warmup=False)
         target_col = collection_id or self.config.collection
-        deleted = await self.store.delete_document(tenant_id, target_col, document_id)
+        deleted = await self.store.delete_document(
+            tenant_id, target_col, document_id, expected_owner=expected_owner, expected_revision=expected_revision,
+        )
         if deleted:
             await self.cache.invalidate_collection(tenant_id, target_col)
             await self.audit_logger.record(
@@ -522,17 +650,20 @@ class AnchorEngine:
         user id in the audit log with a stable pseudonym. Returns the number of documents deleted.
         """
         await self._ensure_ready(warmup=False)
-        collections = (
-            [collection_id]
-            if collection_id is not None
-            else [c.collection_id for c in await self.store.list_collections(tenant_id)]
-        )
-        total_deleted = 0
-        for col_id in collections:
-            deleted = await self.store.delete_by_owner(tenant_id, col_id, owner_id)
-            if deleted:
-                total_deleted += deleted
-            await self.cache.invalidate_collection(tenant_id, col_id)
+        async with self._source_lock:
+            collections = (
+                [collection_id]
+                if collection_id is not None
+                else sorted({c.collection_id for c in await self.store.list_collections(tenant_id)}
+                            | {s["collection_id"] for s in await self.jobs.list_sources(tenant_id)})
+            )
+            total_deleted = 0
+            for col_id in collections:
+                await self.jobs.erase_push_documents(tenant_id, col_id, owner_id)
+                deleted = await self.store.delete_by_owner(tenant_id, col_id, owner_id)
+                if deleted:
+                    total_deleted += deleted
+                await self.cache.invalidate_collection(tenant_id, col_id)
         pseudonymized = 0
         if pseudonymize_audit and hasattr(self.audit_logger, "pseudonymize_user"):
             pseudonymized = await self.audit_logger.pseudonymize_user(tenant_id, owner_id)
@@ -571,10 +702,28 @@ class AnchorEngine:
         await self._ensure_ready()
         gen_id = await self.ingestion.reindex_collection(tenant_id, collection_id, documents)
         await self.cache.invalidate_collection(tenant_id, collection_id)
-        await self.store.purge_generations(
+        await self.purge_generations(
             tenant_id, collection_id, keep_retired=self.config.store.keep_retired_generations
         )
         return gen_id
+
+    async def purge_generations(
+        self, tenant_id: str, collection_id: str, *, keep_retired: int = 1,
+    ) -> int:
+        """Prune history once this engine's queries for the collection have finished."""
+        await self._ensure_ready(warmup=False)
+        key = (tenant_id, collection_id)
+        async with self._retention:
+            await self._retention.wait_for(lambda: key not in self._purging)
+            self._purging.add(key)
+        try:
+            async with self._retention:
+                await self._retention.wait_for(lambda: key not in self._readers)
+            return await self.store.purge_generations(tenant_id, collection_id, keep_retired=keep_retired)
+        finally:
+            async with self._retention:
+                self._purging.remove(key)
+                self._retention.notify_all()
 
     async def rollback(
         self, tenant_id: str, collection_id: str, target_generation_id: str | None = None

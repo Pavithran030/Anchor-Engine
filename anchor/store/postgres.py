@@ -28,6 +28,7 @@ from anchor.core.models import (
     ChunkRecord,
     CollectionInfo,
     DocumentRecord,
+    DocumentRevision,
     IndexGeneration,
     Principal,
     ScoredChunk,
@@ -85,7 +86,7 @@ def build_postgres_metadata_sql(
             for v in value:
                 params.extend([key, json.dumps(v)])
         elif value is None:
-            clauses.append(f"({alias}.metadata_json -> %s) IS NULL")
+            clauses.append(f"({alias}.metadata_json -> %s) = 'null'::jsonb")
             params.append(key)
         else:
             clauses.append(f"{alias}.metadata_json -> %s = %s::jsonb")
@@ -177,6 +178,51 @@ class PostgresPgvectorStore:
         except ImportError:
             self._single = await psycopg.AsyncConnection.connect(self.dsn, row_factory=dict_row)
         await self._create_schema()
+        await self._synchronize_active_acls()
+
+    async def _synchronize_active_acls(self) -> None:
+        async with self._conn() as conn:
+            stale = await self._fetchall(
+                conn,
+                "SELECT old.tenant_id,old.collection_id,old.generation_id FROM anchor_documents old "
+                "JOIN anchor_collections col ON col.tenant_id=old.tenant_id AND col.collection_id=old.collection_id "
+                "JOIN anchor_documents active ON active.tenant_id=col.tenant_id AND active.collection_id=col.collection_id "
+                "AND active.generation_id=col.active_generation_id AND active.document_id=old.document_id "
+                "WHERE old.generation_id<>active.generation_id AND (old.visibility IS DISTINCT FROM active.visibility "
+                "OR old.owner_id IS DISTINCT FROM active.owner_id OR old.allowed_users_json IS DISTINCT FROM active.allowed_users_json "
+                "OR old.allowed_roles_json IS DISTINCT FROM active.allowed_roles_json) "
+                "UNION SELECT old.tenant_id,old.collection_id,old.generation_id FROM anchor_chunks old "
+                "JOIN anchor_collections col ON col.tenant_id=old.tenant_id AND col.collection_id=old.collection_id "
+                "JOIN anchor_chunks active ON active.tenant_id=col.tenant_id AND active.collection_id=col.collection_id "
+                "AND active.generation_id=col.active_generation_id AND active.document_id=old.document_id "
+                "WHERE old.generation_id<>active.generation_id AND (old.visibility IS DISTINCT FROM active.visibility "
+                "OR old.owner_id IS DISTINCT FROM active.owner_id OR old.allowed_users_json IS DISTINCT FROM active.allowed_users_json "
+                "OR old.allowed_roles_json IS DISTINCT FROM active.allowed_roles_json)",
+            )
+            await conn.execute(
+                "UPDATE anchor_documents AS old SET visibility=active.visibility, owner_id=active.owner_id, "
+                "allowed_users_json=active.allowed_users_json, allowed_roles_json=active.allowed_roles_json "
+                "FROM anchor_collections col JOIN anchor_documents active ON active.tenant_id=col.tenant_id "
+                "AND active.collection_id=col.collection_id AND active.generation_id=col.active_generation_id "
+                "WHERE old.tenant_id=col.tenant_id AND old.collection_id=col.collection_id "
+                "AND old.document_id=active.document_id AND old.generation_id<>active.generation_id "
+                "AND (old.visibility IS DISTINCT FROM active.visibility OR old.owner_id IS DISTINCT FROM active.owner_id "
+                "OR old.allowed_users_json IS DISTINCT FROM active.allowed_users_json "
+                "OR old.allowed_roles_json IS DISTINCT FROM active.allowed_roles_json)"
+            )
+            await conn.execute(
+                "UPDATE anchor_chunks AS old SET visibility=active.visibility, owner_id=active.owner_id, "
+                "allowed_users_json=active.allowed_users_json, allowed_roles_json=active.allowed_roles_json "
+                "FROM anchor_collections col JOIN anchor_chunks active ON active.tenant_id=col.tenant_id "
+                "AND active.collection_id=col.collection_id AND active.generation_id=col.active_generation_id "
+                "WHERE old.tenant_id=col.tenant_id AND old.collection_id=col.collection_id "
+                "AND old.document_id=active.document_id AND old.generation_id<>active.generation_id "
+                "AND (old.visibility IS DISTINCT FROM active.visibility OR old.owner_id IS DISTINCT FROM active.owner_id "
+                "OR old.allowed_users_json IS DISTINCT FROM active.allowed_users_json "
+                "OR old.allowed_roles_json IS DISTINCT FROM active.allowed_roles_json)"
+            )
+            for row in stale:
+                await self._touch(conn, row["tenant_id"], row["collection_id"], row["generation_id"])
 
     async def close(self) -> None:
         if self._pool is not None:
@@ -532,17 +578,33 @@ class PostgresPgvectorStore:
         assert row is not None
         return self._generation(row)
 
-    async def _activate(self, conn: Any, tenant_id: str, collection_id: str, generation_id: str) -> None:
-        active = await self._active_gen(conn, tenant_id, collection_id)
-        if active is None:
+    async def _activate(
+        self, conn: Any, tenant_id: str, collection_id: str, generation_id: str,
+        expected_collection: CollectionInfo | None = None,
+    ) -> None:
+        col = await self._fetchone(
+            conn, "SELECT * FROM anchor_collections WHERE tenant_id=%s AND collection_id=%s FOR UPDATE",
+            (tenant_id, collection_id),
+        )
+        if col is None:
             raise CollectionNotFoundError(f"Collection not found: {tenant_id}/{collection_id}")
+        if expected_collection is not None and self._collection(col) != expected_collection:
+            raise GenerationNotFoundError("Collection changed during reindex")
+        active = col["active_generation_id"]
         gen = await self._fetchone(
             conn,
-            "SELECT 1 FROM anchor_generations WHERE tenant_id = %s AND collection_id = %s AND generation_id = %s",
+            "SELECT status FROM anchor_generations WHERE tenant_id = %s AND collection_id = %s AND generation_id = %s",
             (tenant_id, collection_id, generation_id),
         )
         if gen is None:
             raise GenerationNotFoundError(f"Generation not found: {generation_id}")
+        if gen["status"] == "failed":
+            raise GenerationNotFoundError("Cannot activate a failed generation")
+        if gen["status"] == "building":
+            rows = await self._fetchall(conn, "SELECT * FROM anchor_documents WHERE tenant_id=%s AND collection_id=%s AND generation_id=%s",
+                                        (tenant_id, collection_id, generation_id))
+            for row in rows:
+                await self._apply_acl(conn, tenant_id, collection_id, row["document_id"], self._acl(row).model_dump())
         now = utc_now()
         if active != generation_id:
             await conn.execute(
@@ -559,11 +621,20 @@ class PostgresPgvectorStore:
         )
         await self._touch(conn, tenant_id, collection_id, generation_id)
 
+    async def fail_generation(self, tenant_id: str, collection_id: str, generation_id: str) -> None:
+        async with self._conn() as conn:
+            await conn.execute(
+                "SELECT 1 FROM anchor_collections WHERE tenant_id=%s AND collection_id=%s FOR UPDATE",
+                (tenant_id, collection_id),
+            )
+            await conn.execute("UPDATE anchor_generations SET status='failed' WHERE tenant_id=%s AND collection_id=%s AND generation_id=%s AND status='building'", (tenant_id, collection_id, generation_id))
+
     async def activate_generation(
-        self, tenant_id: str, collection_id: str, generation_id: str
+        self, tenant_id: str, collection_id: str, generation_id: str,
+        *, expected_collection: CollectionInfo | None = None,
     ) -> CollectionInfo:
         async with self._conn() as conn:
-            await self._activate(conn, tenant_id, collection_id, generation_id)
+            await self._activate(conn, tenant_id, collection_id, generation_id, expected_collection)
         col = await self.get_collection(tenant_id, collection_id)
         assert col is not None
         return col
@@ -572,6 +643,10 @@ class PostgresPgvectorStore:
         self, tenant_id: str, collection_id: str, target_generation_id: str | None = None
     ) -> CollectionInfo:
         async with self._conn() as conn:
+            await conn.execute(
+                "SELECT 1 FROM anchor_collections WHERE tenant_id=%s AND collection_id=%s FOR UPDATE",
+                (tenant_id, collection_id),
+            )
             target = target_generation_id
             if target is None:
                 active = await self._active_gen(conn, tenant_id, collection_id)
@@ -590,6 +665,8 @@ class PostgresPgvectorStore:
                 if row is None:
                     raise GenerationNotFoundError("No retired generation available to roll back to")
                 target = str(row["generation_id"])
+            if not await self._fetchone(conn, "SELECT 1 FROM anchor_generations WHERE tenant_id=%s AND collection_id=%s AND generation_id=%s AND status='retired' FOR UPDATE", (tenant_id, collection_id, target)):
+                raise GenerationNotFoundError("Rollback requires a retired generation")
             await self._activate(conn, tenant_id, collection_id, target)
         col = await self.get_collection(tenant_id, collection_id)
         assert col is not None
@@ -609,6 +686,10 @@ class PostgresPgvectorStore:
         self, tenant_id: str, collection_id: str, *, keep_retired: int = 1
     ) -> int:
         async with self._conn() as conn:
+            await conn.execute(
+                "SELECT 1 FROM anchor_collections WHERE tenant_id=%s AND collection_id=%s FOR UPDATE",
+                (tenant_id, collection_id),
+            )
             rows = await self._fetchall(
                 conn,
                 """
@@ -636,6 +717,8 @@ class PostgresPgvectorStore:
         chunks: list[ChunkRecord],
         *,
         generation_id: str | None = None,
+        expected_owner: str | None = None,
+        expected_revision: DocumentRevision | None = None,
     ) -> tuple[int, int]:
         col = await self.ensure_collection(document.tenant_id, document.collection_id)
         gen_id = generation_id or document.generation_id or col.active_generation_id
@@ -643,6 +726,16 @@ class PostgresPgvectorStore:
         now = utc_now()
         emb_cast = "%s::vector" if self.has_pgvector else "%s::real[]"
         async with self._conn() as conn:
+            await self._check_write(conn, t_id, c_id, d_id, expected_owner, expected_revision)
+            gen = await self._fetchone(conn,
+                "SELECT status FROM anchor_generations WHERE tenant_id=%s AND collection_id=%s AND generation_id=%s FOR UPDATE",
+                (t_id, c_id, gen_id))
+            if gen is None or gen["status"] not in {"active", "building"}:
+                raise GenerationNotFoundError("Writes require an active or building generation")
+            if gen_id == await self._active_gen(conn, t_id, c_id):
+                await self._apply_acl(conn, t_id, c_id, d_id, document.acl.model_dump())
+            elif expected_owner is not None or expected_revision is not None:
+                raise GenerationNotFoundError("Active generation changed during ingestion")
             await conn.execute(
                 "DELETE FROM anchor_chunks WHERE tenant_id = %s AND collection_id = %s "
                 "AND generation_id = %s AND document_id = %s",
@@ -767,9 +860,12 @@ class PostgresPgvectorStore:
             )
         return [self._document(r) for r in rows]
 
-    async def _delete_where(self, tenant_id: str, collection_id: str, column: str, value: str) -> int:
+    async def _delete_where(self, tenant_id: str, collection_id: str, column: str, value: str, expected_owner: str | None = None,
+        expected_revision: DocumentRevision | None = None,
+    ) -> int:
         assert column in {"document_id", "source_uri", "owner_id"}
         async with self._conn() as conn:
+            await self._check_write(conn, tenant_id, collection_id, value, expected_owner, expected_revision)
             rows = await self._fetchall(
                 conn,
                 f"SELECT generation_id, document_id FROM anchor_documents WHERE tenant_id = %s "
@@ -789,8 +885,10 @@ class PostgresPgvectorStore:
                 await self._touch(conn, tenant_id, collection_id, gen)
         return len({r["document_id"] for r in rows})
 
-    async def delete_document(self, tenant_id: str, collection_id: str, document_id: str) -> int:
-        return await self._delete_where(tenant_id, collection_id, "document_id", document_id)
+    async def delete_document(self, tenant_id: str, collection_id: str, document_id: str, *, expected_owner: str | None = None,
+        expected_revision: DocumentRevision | None = None,
+    ) -> int:
+        return await self._delete_where(tenant_id, collection_id, "document_id", document_id, expected_owner, expected_revision)
 
     async def delete_by_source(self, tenant_id: str, collection_id: str, source_uri: str) -> int:
         return await self._delete_where(tenant_id, collection_id, "source_uri", source_uri)
@@ -799,8 +897,39 @@ class PostgresPgvectorStore:
         return await self._delete_where(tenant_id, collection_id, "owner_id", owner_id)
 
     async def update_document_acl(
-        self, tenant_id: str, collection_id: str, document_id: str, acl: dict[str, Any]
+        self, tenant_id: str, collection_id: str, document_id: str, acl: dict[str, Any], *, expected_owner: str | None = None,
+        expected_revision: DocumentRevision | None = None,
     ) -> bool:
+        async with self._conn() as conn:
+            await self._check_write(conn, tenant_id, collection_id, document_id, expected_owner, expected_revision)
+            return await self._apply_acl(conn, tenant_id, collection_id, document_id, acl)
+
+    async def _check_write(self, conn: Any, tenant_id: str, collection_id: str, document_id: str, expected_owner: str | None,
+        expected_revision: DocumentRevision | None = None,
+    ) -> None:
+        from anchor.core.errors import AuthorizationError, DocumentConflictError
+
+        await conn.execute("SELECT 1 FROM anchor_collections WHERE tenant_id=%s AND collection_id=%s FOR UPDATE",
+                           (tenant_id, collection_id))
+        if expected_owner is not None and await self._fetchall(
+            conn, "SELECT 1 FROM anchor_documents WHERE tenant_id=%s AND collection_id=%s AND document_id=%s "
+            "AND owner_id IS DISTINCT FROM %s LIMIT 1", (tenant_id, collection_id, document_id, expected_owner)
+        ):
+            raise AuthorizationError("Document ownership changed")
+
+        if expected_revision is not None:
+            row = await self._fetchone(
+                conn, "SELECT d.* FROM anchor_documents d JOIN anchor_collections c "
+                "ON c.tenant_id=d.tenant_id AND c.collection_id=d.collection_id "
+                "AND c.active_generation_id=d.generation_id "
+                "WHERE d.tenant_id=%s AND d.collection_id=%s AND d.document_id=%s AND NOT d.deleted",
+                (tenant_id, collection_id, document_id),
+            )
+            revision = self._document(row).revision if row else "absent"
+            if revision != expected_revision:
+                raise DocumentConflictError("Document changed during the request")
+
+    async def _apply_acl(self, conn: Any, tenant_id: str, collection_id: str, document_id: str, acl: dict[str, Any]) -> bool:
         parsed = ACL.model_validate(acl)
         vals = (
             parsed.visibility,
@@ -808,29 +937,28 @@ class PostgresPgvectorStore:
             json.dumps(parsed.allowed_users),
             json.dumps(parsed.allowed_roles),
         )
-        async with self._conn() as conn:
-            gens = await self._fetchall(
-                conn,
-                "SELECT generation_id FROM anchor_documents WHERE tenant_id = %s AND collection_id = %s "
-                "AND document_id = %s",
-                (tenant_id, collection_id, document_id),
-            )
-            if not gens:
-                return False
-            await conn.execute(
-                "UPDATE anchor_documents SET visibility = %s, owner_id = %s, allowed_users_json = %s::jsonb, "
-                "allowed_roles_json = %s::jsonb, updated_at = %s WHERE tenant_id = %s AND collection_id = %s "
-                "AND document_id = %s",
-                (*vals, utc_now(), tenant_id, collection_id, document_id),
-            )
-            await conn.execute(
-                "UPDATE anchor_chunks SET visibility = %s, owner_id = %s, allowed_users_json = %s::jsonb, "
-                "allowed_roles_json = %s::jsonb WHERE tenant_id = %s AND collection_id = %s "
-                "AND document_id = %s",
-                (*vals, tenant_id, collection_id, document_id),
-            )
-            for g in {str(r["generation_id"]) for r in gens}:
-                await self._touch(conn, tenant_id, collection_id, g)
+        gens = await self._fetchall(
+            conn,
+            "SELECT generation_id FROM anchor_documents WHERE tenant_id = %s AND collection_id = %s "
+            "AND document_id = %s",
+            (tenant_id, collection_id, document_id),
+        )
+        if not gens:
+            return False
+        await conn.execute(
+            "UPDATE anchor_documents SET visibility = %s, owner_id = %s, allowed_users_json = %s::jsonb, "
+            "allowed_roles_json = %s::jsonb, updated_at = %s WHERE tenant_id = %s AND collection_id = %s "
+            "AND document_id = %s",
+            (*vals, utc_now(), tenant_id, collection_id, document_id),
+        )
+        await conn.execute(
+            "UPDATE anchor_chunks SET visibility = %s, owner_id = %s, allowed_users_json = %s::jsonb, "
+            "allowed_roles_json = %s::jsonb WHERE tenant_id = %s AND collection_id = %s "
+            "AND document_id = %s",
+            (*vals, tenant_id, collection_id, document_id),
+        )
+        for g in {str(r["generation_id"]) for r in gens}:
+            await self._touch(conn, tenant_id, collection_id, g)
         return True
 
     async def reset_collection(self, tenant_id: str, collection_id: str) -> None:
@@ -991,12 +1119,13 @@ class PostgresPgvectorStore:
         principal: Principal,
         *,
         require_acl: bool = True,
+        generation_id: str | None = None,
     ) -> list[ChunkRecord]:
         if not chunk_ids:
             return []
         acl_sql, acl_params = build_postgres_acl_sql(principal, alias="c", require_acl=require_acl)
         async with self._conn() as conn:
-            gen = await self._active_gen(conn, tenant_id, collection_id)
+            gen = generation_id or await self._active_gen(conn, tenant_id, collection_id)
             if gen is None:
                 return []
             rows = await self._fetchall(

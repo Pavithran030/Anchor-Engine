@@ -16,6 +16,7 @@ class BuiltContext:
     citations: list[Citation] = field(default_factory=list)
     used_chunk_ids: list[str] = field(default_factory=list)
     estimated_tokens: int = 0
+    evidence: dict[str, str] = field(default_factory=dict)
 
 
 class ContextBuilder:
@@ -59,10 +60,12 @@ class ContextBuilder:
         parent_map = {}
         if self.expand_parents and parent_ids:
             parents = await self.store.get_chunks_by_ids(
-                tenant_id, collection_id, parent_ids, principal, require_acl=require_acl
+                tenant_id, collection_id, parent_ids, principal, require_acl=require_acl,
+                generation_id=scored_chunks[0].chunk.generation_id,
             )
             parent_map = {p.chunk_id: p for p in parents}
 
+        evidence: dict[str, str] = {}
         blocks: list[str] = []
         citations: list[Citation] = []
         used_chunk_ids: list[str] = []
@@ -114,6 +117,7 @@ class ContextBuilder:
             block = header + body_text
             est = self._estimate_tokens(block)
 
+            evidence[ref_id] = body_text
             blocks.append(block)
             tokens_used += est
             used_chunk_ids.append(chunk.chunk_id)
@@ -136,4 +140,5 @@ class ContextBuilder:
             citations=citations,
             used_chunk_ids=used_chunk_ids,
             estimated_tokens=tokens_used,
+            evidence=evidence,
         )

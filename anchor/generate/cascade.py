@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 
 from anchor.core.config import GenerationConfig
@@ -69,6 +70,17 @@ def build_extractive_fallback(citations: list[Citation]) -> str:
     return "\n".join(lines)
 
 
+@asynccontextmanager
+async def _close_tokens(tokens: AsyncIterator[str]) -> AsyncIterator[AsyncIterator[str]]:
+    try:
+        yield tokens
+    finally:
+        close = getattr(tokens, "aclose", None)
+        if close is not None:
+            with suppress(Exception):
+                await close()
+
+
 class ProviderCascade:
     """Ordered provider fallback cascade enforcing data-policy tags, timeouts, budgets, and never-500."""
 
@@ -85,7 +97,7 @@ class ProviderCascade:
         }
 
     def _eligible_providers(self, allowed_policies: list[DataPolicy] | None) -> list[LLMProvider]:
-        allowed_set = set(allowed_policies) if allowed_policies else None
+        allowed_set = set(allowed_policies) if allowed_policies is not None else None
         out: list[LLMProvider] = []
         for p in self.providers:
             if not p.is_configured():
@@ -128,7 +140,7 @@ class ProviderCascade:
                         json_mode=json_mode,
                         timeout_s=call_timeout,
                     ),
-                    timeout=call_timeout + 1.0,
+                    timeout=call_timeout,
                 )
                 breaker.record_success()
                 return raw, provider.name
@@ -171,7 +183,7 @@ class ProviderCascade:
                             json_mode=False,
                             timeout_s=call_timeout,
                         ),
-                        timeout=call_timeout + 1.0,
+                        timeout=call_timeout,
                     )
                     breaker.record_success()
                     text = strip_reasoning_tags(raw) if self.config.strip_reasoning_tags else raw
@@ -195,17 +207,22 @@ class ProviderCascade:
                     if not exc.retryable or attempt >= self.config.max_retries:
                         breaker.record_failure()
                         break
-                    await asyncio.sleep(min(0.2 * (2**attempt), 1.0))
+                    await asyncio.sleep(min(0.2 * (2**attempt), 1.0, max(0.0, deadline - time.monotonic())))
                 except Exception as exc:
                     breaker.record_failure()
                     errors.append(f"{provider.name}:{type(exc).__name__}")
                     break
 
+        return self._fallback(citations, llm_calls, errors)
+
+    def _fallback(
+        self, citations: list[Citation] | None, llm_calls: int, errors: list[str]
+    ) -> CascadeResult:
         if self.config.extractive_fallback:
             return CascadeResult(
                 text=build_extractive_fallback(citations or []),
                 provider_used="extractive_fallback",
-                provider_fallback=bool(eligible),
+                provider_fallback=bool(llm_calls),
                 extractive_fallback=True,
                 llm_calls=llm_calls,
                 errors=errors,
@@ -215,7 +232,6 @@ class ProviderCascade:
             text="I am temporarily unable to generate a grounded response because no provider succeeded.",
             provider_used="none",
             provider_fallback=True,
-            extractive_fallback=True,
             llm_calls=llm_calls,
             errors=errors,
         )
@@ -228,89 +244,75 @@ class ProviderCascade:
         citations: list[Citation] | None = None,
         temperature: float = 0.0,
         max_tokens: int = 1024,
-    ) -> AsyncIterator[tuple[str, CascadeResult | None]]:
+    ) -> AsyncGenerator[tuple[str, CascadeResult | None], None]:
         """Stream sanitized tokens, falling back seamlessly to next provider or extractive output."""
         eligible = self._eligible_providers(allowed_policies)
         deadline = time.monotonic() + self.config.total_budget_s
         errors: list[str] = []
+        llm_calls = 0
 
         for idx, provider in enumerate(eligible):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
             breaker = self._breakers.setdefault(provider.name, CircuitBreaker())
-            sanitizer = StreamingThinkSanitizer()
-            guard = StreamingOutputGuard()
-            emitted_any = False
-            collected: list[str] = []
-            try:
-                async for raw_tok in provider.stream(
-                    messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    timeout_s=min(self.config.timeout_s, remaining),
-                ):
-                    if time.monotonic() > deadline:
-                        raise ProviderError(
-                            f"{provider.name} exceeded total generation budget",
-                            provider_name=provider.name,
-                        )
-                    visible = (
-                        sanitizer.feed(raw_tok)
-                        if self.config.strip_reasoning_tags
-                        else raw_tok
-                    )
-                    safe = guard.feed(visible)
-                    if safe:
-                        emitted_any = True
-                        collected.append(safe)
-                        yield safe, None
-                tail = sanitizer.flush() if self.config.strip_reasoning_tags else ""
-                tail = guard.feed(tail) + guard.flush()
-                if tail:
-                    emitted_any = True
-                    collected.append(tail)
-                    yield tail, None
-                if not "".join(collected).strip():
-                    raise ProviderError(
-                        f"{provider.name} streamed an empty answer", provider_name=provider.name
-                    )
-                breaker.record_success()
-                yield "", CascadeResult(
-                    text="".join(collected).strip(),
-                    provider_used=provider.name,
-                    provider_fallback=(idx > 0),
-                    extractive_fallback=False,
-                    llm_calls=1,
-                    errors=errors,
-                )
-                return
-            except Exception as exc:
-                breaker.record_failure()
-                errors.append(f"{provider.name}:{type(exc).__name__}")
-                if emitted_any:
-                    # Stream started before disconnecting: close cleanly without duplicating
-                    tail = guard.flush()
+            for attempt in range(self.config.max_retries + 1):
+                now = time.monotonic()
+                call_timeout = min(self.config.timeout_s, deadline - now)
+                if call_timeout <= 0:
+                    errors.append("total_budget_exceeded")
+                    break
+                attempt_deadline = now + call_timeout
+                sanitizer = StreamingThinkSanitizer()
+                guard = StreamingOutputGuard()
+                collected: list[str] = []
+                try:
+                    llm_calls += 1
+                    async with _close_tokens(provider.stream(
+                        messages, temperature=temperature, max_tokens=max_tokens, timeout_s=call_timeout,
+                    )) as tokens:
+                        while True:
+                            try:
+                                remaining = attempt_deadline - time.monotonic()
+                                if remaining <= 0:
+                                    raise TimeoutError
+                                async with asyncio.timeout(remaining):
+                                    raw_token = await anext(tokens)
+                            except StopAsyncIteration:
+                                break
+                            visible = sanitizer.feed(raw_token) if self.config.strip_reasoning_tags else raw_token
+                            safe = guard.feed(visible)
+                            if safe:
+                                collected.append(safe)
+                                yield safe, None
+                    tail = sanitizer.flush() if self.config.strip_reasoning_tags else ""
+                    tail = guard.feed(tail) + guard.flush()
                     if tail:
                         collected.append(tail)
                         yield tail, None
+                    answer = "".join(collected).strip()
+                    if not answer:
+                        raise ProviderError(f"{provider.name} streamed an empty answer", retryable=True)
+                    breaker.record_success()
                     yield "", CascadeResult(
-                        text="".join(collected).strip(),
-                        provider_used=provider.name,
-                        provider_fallback=(idx > 0),
-                        extractive_fallback=False,
-                        llm_calls=1,
-                        errors=errors,
-                        truncated=True,
+                        text=answer, provider_used=provider.name, provider_fallback=(idx > 0),
+                        llm_calls=llm_calls, errors=errors,
                     )
                     return
+                except Exception as exc:
+                    errors.append(f"{provider.name}:{type(exc).__name__}")
+                    if collected:
+                        breaker.record_failure()
+                        tail = guard.flush()
+                        if tail:
+                            collected.append(tail)
+                            yield tail, None
+                        yield "", CascadeResult(
+                            text="".join(collected).strip(), provider_used=provider.name,
+                            provider_fallback=(idx > 0), llm_calls=llm_calls, errors=errors, truncated=True,
+                        )
+                        return
+                    if not isinstance(exc, ProviderError) or not exc.retryable or attempt >= self.config.max_retries:
+                        breaker.record_failure()
+                        break
+                    await asyncio.sleep(min(0.2 * (2**attempt), 1.0, max(0.0, deadline - time.monotonic())))
 
-        fallback_text = build_extractive_fallback(citations or [])
-        yield fallback_text, CascadeResult(
-            text=fallback_text,
-            provider_used="extractive_fallback",
-            provider_fallback=bool(eligible),
-            extractive_fallback=True,
-            llm_calls=0,
-            errors=errors,
-        )
+        fallback = self._fallback(citations, llm_calls, errors)
+        yield fallback.text, fallback

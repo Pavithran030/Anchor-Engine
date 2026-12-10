@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -72,8 +73,10 @@ def validate_metadata_filter(metadata_filter: dict[str, Any] | None) -> None:
             raise ValidationError(f"Unsupported metadata filter key: {key!r}")
         values = value if isinstance(value, list) else [value]
         for v in values:
-            if v is None and not isinstance(value, list):
+            if v is None:
                 continue
+            if isinstance(v, float) and not math.isfinite(v):
+                raise ValidationError("Metadata filter numbers must be finite")
             if not isinstance(v, _FILTER_SCALARS):
                 raise ValidationError(
                     f"Metadata filter value for {key!r} must be a scalar or a list of scalars"
@@ -94,20 +97,21 @@ def compile_sqlite_metadata_where(
     for raw_key, value in sorted(metadata_filter.items()):
         if not _SAFE_META_KEY.match(raw_key):
             raise ValidationError(f"Unsupported metadata filter key: {raw_key!r}")
-        json_path = f"$.{raw_key}"
-        if isinstance(value, list):
-            if not value:
-                return "0=1", []
-            placeholders = ",".join("?" for _ in value)
-            clauses.append(f"json_extract({alias}.metadata_json, ?) IN ({placeholders})")
-            params.append(json_path)
-            params.extend(value)
-        elif value is None:
-            clauses.append(f"json_extract({alias}.metadata_json, ?) IS NULL")
-            params.append(json_path)
-        else:
-            clauses.append(f"json_extract({alias}.metadata_json, ?) = ?")
-            params.extend([json_path, value])
+        path = f'$."{raw_key}"'
+        values = value if isinstance(value, list) else [value]
+        if not values:
+            return "0=1", []
+        options = []
+        for v in values:
+            if v is None or isinstance(v, bool):
+                kind = "null" if v is None else str(v).lower()
+                options.append(f"json_type({alias}.metadata_json, ?) = ?")
+                params.extend([path, kind])
+            else:
+                kinds = "('text')" if isinstance(v, str) else "('integer','real')"
+                options.append(f"(json_type({alias}.metadata_json, ?) IN {kinds} AND json_extract({alias}.metadata_json, ?) = ?)")
+                params.extend([path, path, v])
+        clauses.append("(" + " OR ".join(options) + ")")
 
     return " AND ".join(clauses), params
 
@@ -118,10 +122,10 @@ def matches_metadata_filter(metadata: dict[str, Any], metadata_filter: dict[str,
         return True
     validate_metadata_filter(metadata_filter)
     for key, expected in metadata_filter.items():
-        actual = metadata.get(key)
-        if isinstance(expected, list):
-            if actual not in expected:
-                return False
-        elif actual != expected:
+        if key not in metadata:
+            return False
+        actual = metadata[key]
+        choices = expected if isinstance(expected, list) else [expected]
+        if not any(actual == v and isinstance(actual, bool) == isinstance(v, bool) for v in choices):
             return False
     return True

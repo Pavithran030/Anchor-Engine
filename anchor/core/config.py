@@ -83,7 +83,11 @@ def _default_source_types() -> list[SourceType]:
     return ["push", "web"]
 
 
-class PDFConfig(BaseModel):
+class ConfigModel(BaseModel, extra="forbid"):
+    """Reject misspelled operator settings at every nesting level."""
+
+
+class PDFConfig(ConfigModel):
     engine: Literal["pypdf", "pymupdf", "auto"] = "pypdf"
     cascade: list[PdfTier] = Field(
         default_factory=_default_pdf_cascade
@@ -91,8 +95,8 @@ class PDFConfig(BaseModel):
     ocr_dpi: int = Field(default=150, ge=72, le=600)
 
 
-class ChunkerConfig(BaseModel):
-    markdown: Literal["header_aware", "recursive", "prose"] = "header_aware"
+class ChunkerConfig(ConfigModel):
+    markdown: Literal["header_aware"] = "header_aware"
     size: int = Field(default=800, ge=64, le=16000)
     overlap: int = Field(default=100, ge=0, le=4000)
     parent_child: bool = False
@@ -105,12 +109,12 @@ class ChunkerConfig(BaseModel):
         return self
 
 
-class ContextualizeConfig(BaseModel):
+class ContextualizeConfig(ConfigModel):
     enabled: bool = False
     max_chunks_per_doc: int = Field(default=50, ge=1, le=5000)
 
 
-class IngestionConfig(BaseModel):
+class IngestionConfig(ConfigModel):
     pdf: PDFConfig = Field(default_factory=PDFConfig)
     chunker: ChunkerConfig = Field(default_factory=ChunkerConfig)
     contextualize: ContextualizeConfig = Field(default_factory=ContextualizeConfig)
@@ -119,13 +123,13 @@ class IngestionConfig(BaseModel):
     injection_mode: Literal["off", "sanitize", "quarantine"] = "sanitize"
 
 
-class RouterConfig(BaseModel):
+class RouterConfig(ConfigModel):
     mode: Literal["rules", "rules_then_classifier"] = "rules_then_classifier"
     classifier_confidence_min: float = Field(default=0.65, ge=0.0, le=1.0)
     allow_agentic: bool = False
 
 
-class LaneConfig(BaseModel):
+class LaneConfig(ConfigModel):
     candidates: int = Field(default=20, ge=1, le=500)
     top_k: int = Field(default=3, ge=1, le=100)
     grading: Literal["none", "confidence_gated", "confidence_gated_batched", "always"] = (
@@ -134,7 +138,7 @@ class LaneConfig(BaseModel):
     max_rewrites: int = Field(default=0, ge=0, le=10)
 
 
-class LanesConfig(BaseModel):
+class LanesConfig(ConfigModel):
     simple: LaneConfig = Field(
         default_factory=lambda: LaneConfig(
             candidates=20, top_k=3, grading="confidence_gated", max_rewrites=0
@@ -147,20 +151,29 @@ class LanesConfig(BaseModel):
     )
 
 
-class FusionConfig(BaseModel):
-    type: Literal["rrf", "linear"] = "rrf"
+class FusionConfig(ConfigModel):
+    type: Literal["rrf"] = "rrf"
     k: int = Field(default=60, ge=1, le=500)
     dense_weight: float = Field(default=1.0, ge=0.0, le=10.0)
     sparse_weight: float = Field(default=1.0, ge=0.0, le=10.0)
 
 
-class RerankerConfig(BaseModel):
+class RerankerConfig(ConfigModel):
     model: str = "lexical-calibrated-v1"
     provider: Literal["local", "hosted", "cross_encoder"] = "local"
     calibrate: bool = True
 
 
-class EmbedderConfig(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def provider_model(cls, data: Any) -> Any:
+        defaults = {"cross_encoder": "cross-encoder/ms-marco-MiniLM-L-6-v2", "hosted": "rerank-english-v3.0"}
+        if isinstance(data, dict) and data.get("provider") in defaults:
+            return {"model": defaults[data["provider"]], **data}
+        return data
+
+
+class EmbedderConfig(ConfigModel):
     model: str = "anchor-hash-384"
     provider: Literal["local", "openai_compatible", "ollama", "gemini", "sentence_transformers"] = (
         "local"
@@ -170,7 +183,22 @@ class EmbedderConfig(BaseModel):
     api_key: str | None = None
 
 
-class RetrievalConfig(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def provider_defaults(cls, data: Any) -> Any:
+        defaults = {
+            "openai_compatible": ("text-embedding-3-small", 1536),
+            "ollama": ("nomic-embed-text", 768),
+            "gemini": ("text-embedding-004", 768),
+            "sentence_transformers": ("BAAI/bge-small-en-v1.5", 384),
+        }
+        if isinstance(data, dict) and data.get("provider") in defaults:
+            model, dimension = defaults[data["provider"]]
+            return {"model": model, "dimension": dimension, **data}
+        return data
+
+
+class RetrievalConfig(ConfigModel):
     router: RouterConfig = Field(default_factory=RouterConfig)
     lanes: LanesConfig = Field(default_factory=LanesConfig)
     fusion: FusionConfig = Field(default_factory=FusionConfig)
@@ -182,7 +210,7 @@ class RetrievalConfig(BaseModel):
     context_token_budget: int = Field(default=3500, ge=256, le=64000)
 
 
-class SemanticCacheConfig(BaseModel):
+class SemanticCacheConfig(ConfigModel):
     enabled: bool = True
     threshold: float = Field(default=0.95, ge=0.5, le=1.0)
     max_entries: int = Field(default=500, ge=1, le=100000)
@@ -200,7 +228,7 @@ class SemanticCacheConfig(BaseModel):
         return self
 
 
-class CacheConfig(BaseModel):
+class CacheConfig(ConfigModel):
     backend: Literal["auto", "memory", "embedded", "redis"] = "auto"
     redis_url: str | None = Field(default=None, description="Required when cache.backend is 'redis'")
     semantic: SemanticCacheConfig = Field(default_factory=SemanticCacheConfig)
@@ -212,7 +240,7 @@ class CacheConfig(BaseModel):
         return self
 
 
-class ProviderSpec(BaseModel):
+class ProviderSpec(ConfigModel):
     name: str
     type: Literal["gemini", "groq", "openai_compatible", "anthropic", "ollama"] = (
         "openai_compatible"
@@ -226,12 +254,12 @@ class ProviderSpec(BaseModel):
     enabled: bool = True
 
 
-class VerifyConfig(BaseModel):
+class VerifyConfig(ConfigModel):
     mode: VerifyMode = "strict"
     on_unsupported: OnUnsupportedPolicy = "abstain"
 
 
-class GenerationConfig(BaseModel):
+class GenerationConfig(ConfigModel):
     providers: list[ProviderSpec] = Field(default_factory=list)
     auto_detect_env: bool = True
     timeout_s: float = Field(default=30.0, gt=0.0, le=300.0)
@@ -242,7 +270,7 @@ class GenerationConfig(BaseModel):
     verify: VerifyConfig = Field(default_factory=VerifyConfig)
 
 
-class SourcePolicyConfig(BaseModel):
+class SourcePolicyConfig(ConfigModel):
     """Operator allow-lists for connectors that can be triggered over the network API."""
 
     allowed_types: list[SourceType] = Field(
@@ -255,6 +283,8 @@ class SourcePolicyConfig(BaseModel):
     sql_dsns: list[str] = Field(
         default_factory=list, description="Exact SQL DSNs that sql_table sources may use via the API"
     )
+    max_sync_bytes: int = Field(default=256 * 1024 * 1024, gt=0)
+    max_sync_documents: int = Field(default=10_000, gt=0)
     web_allowed_domains: list[str] = Field(
         default_factory=list,
         description="If non-empty, web sources may only fetch these domains (and subdomains)",
@@ -262,13 +292,13 @@ class SourcePolicyConfig(BaseModel):
     allow_http: bool = False
 
 
-class RateLimitConfig(BaseModel):
+class RateLimitConfig(ConfigModel):
     enabled: bool = True
     requests_per_minute: int = Field(default=600, ge=1, le=1_000_000)
     burst: int = Field(default=120, ge=1, le=100_000)
 
 
-class SecurityConfig(BaseModel):
+class SecurityConfig(ConfigModel):
     acl: Literal["required", "optional"] = "required"
     shield_sources: bool = True
     sources: SourcePolicyConfig = Field(default_factory=SourcePolicyConfig)
@@ -280,7 +310,7 @@ class SecurityConfig(BaseModel):
     cors_origins: list[str] = Field(default_factory=lambda: _default_cors_origins())
 
 
-class StoreConfig(BaseModel):
+class StoreConfig(ConfigModel):
     backend: Literal["embedded", "memory", "postgres", "qdrant"] = "embedded"
     data_dir: str = Field(default_factory=lambda: os.environ.get("ANCHOR_DATA_DIR") or ".anchor_data")
     dsn: str | None = Field(default=None, description="PostgreSQL DSN for backend=postgres")
@@ -297,7 +327,7 @@ class StoreConfig(BaseModel):
         return self
 
 
-class PipelineConfig(BaseModel):
+class PipelineConfig(ConfigModel):
     """Top-level declarative Anchor pipeline configuration."""
 
     version: Literal[1] = 1
@@ -308,6 +338,14 @@ class PipelineConfig(BaseModel):
     cache: CacheConfig = Field(default_factory=CacheConfig)
     generation: GenerationConfig = Field(default_factory=GenerationConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
+
+    def check_retrieval_egress(self, policies: list[DataPolicy], *, rerank: bool) -> None:
+        from anchor.core.errors import ValidationError
+
+        remote = self.retrieval.embedder.provider in {"openai_compatible", "gemini", "ollama"}
+        network_adapter = remote or (rerank and self.retrieval.reranker.provider == "hosted")
+        if network_adapter and ("trusted-cloud" not in self.security.allowed_provider_policies or "trusted-cloud" not in policies):
+            raise ValidationError("Collection policy disallows network retrieval adapters")
 
     def resolved_confidence_threshold(self, calibrated: float | None = None) -> float:
         """Return explicit threshold or calibrated collection threshold."""
@@ -349,4 +387,14 @@ def dump_pipeline_config_yaml(config: PipelineConfig) -> str:
     embedder = data.get("retrieval", {}).get("embedder", {})
     if embedder.get("api_key"):
         embedder["api_key"] = "${REDACTED_API_KEY}"
+    for section, field, variable in (
+        ("store", "qdrant_api_key", "ANCHOR_QDRANT_API_KEY"),
+        ("store", "dsn", "ANCHOR_STORE_DSN"),
+        ("store", "url", "ANCHOR_STORE_URL"),
+        ("cache", "redis_url", "ANCHOR_REDIS_URL"),
+    ):
+        if data[section].get(field):
+            data[section][field] = "${" + variable + "}"
+    sources = data["security"]["sources"]
+    sources["sql_dsns"] = [f"${{ANCHOR_SQL_DSN_{i}}}" for i in range(len(sources["sql_dsns"]))]
     return yaml.safe_dump(data, sort_keys=False)

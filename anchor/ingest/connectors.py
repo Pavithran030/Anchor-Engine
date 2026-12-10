@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import importlib.metadata
+import os
 import re
 import shutil
 import sqlite3
 import subprocess
+import tempfile
+from collections.abc import AsyncIterator, Generator, Iterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -26,17 +29,56 @@ DEFAULT_MAX_FILES = 10_000
 _DEFAULT_EXTS = {".md", ".markdown", ".txt", ".pdf", ".html", ".htm", ".py", ".json", ".jsonl", ".csv", ".docx", ".pptx", ".xlsx"}
 
 
-class LocalFilesystemConnector:
+class _Connector:
+    def __init__(self) -> None:
+        self.reconciliation_complete = True
+
+    async def iter_documents(self, config: dict[str, Any]) -> AsyncIterator[DocumentInput]:
+        raise NotImplementedError
+        yield  # pragma: no cover
+
+    async def fetch_documents(self, config: dict[str, Any]) -> list[DocumentInput]:
+        return [doc async for doc in self.iter_documents(config)]
+
+
+def _walk_files(root: Path) -> Iterator[Path]:
+    def on_error(error: OSError) -> None:
+        raise IngestionError("Could not completely enumerate the source directory") from error
+
+    for directory, dirs, names in os.walk(root, onerror=on_error):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in _SKIP_DIRS)
+        for name in sorted(names):
+            yield Path(directory) / name
+
+
+def _git_paths(git: str, repo: Path) -> Iterator[str]:
+    with tempfile.TemporaryFile() as paths:
+        subprocess.run([git, "-C", str(repo), "-c", "core.fsmonitor=false", "ls-files", "-z"],  # noqa: S603 - fixed argv
+                       stdout=paths, check=True, timeout=30)
+        paths.seek(0)
+        rest = b""
+        while block := paths.read(65536):
+            *names, rest = (rest + block).split(b"\0")
+            for name in names:
+                yield os.fsdecode(name)
+
+
+class LocalFilesystemConnector(_Connector):
     """Safely walks a local directory and yields DocumentInput objects."""
 
     @property
     def source_type(self) -> str:
         return "filesystem"
 
-    async def fetch_documents(self, config: dict[str, Any]) -> list[DocumentInput]:
-        return await asyncio.to_thread(self._fetch_sync, config)
+    async def iter_documents(self, config: dict[str, Any]) -> AsyncIterator[DocumentInput]:
+        items = self._fetch_sync(config)
+        try:
+            while (doc := await asyncio.to_thread(next, items, None)) is not None:
+                yield doc
+        finally:
+            items.close()
 
-    def _fetch_sync(self, config: dict[str, Any]) -> list[DocumentInput]:
+    def _fetch_sync(self, config: dict[str, Any]) -> Generator[DocumentInput, None, None]:
         root = Path(str(config["root_dir"])).resolve()
         if not root.exists() or not root.is_dir():
             raise IngestionError(f"Directory does not exist: {root}")
@@ -46,10 +88,9 @@ class LocalFilesystemConnector:
         acl = ACL.model_validate(config.get("acl") or {"visibility": "public"})
         max_file_bytes = int(config.get("max_file_bytes", DEFAULT_MAX_FILE_BYTES))
         max_files = int(config.get("max_files", DEFAULT_MAX_FILES))
-        skipped_large = 0
 
-        docs: list[DocumentInput] = []
-        for path in sorted(root.rglob("*")):
+        count = 0
+        for path in _walk_files(root):
             if not path.is_file():
                 continue
             rel_parts = path.relative_to(root).parts
@@ -63,15 +104,15 @@ class LocalFilesystemConnector:
             if path.is_symlink():
                 continue
             if resolved.stat().st_size > max_file_bytes:
-                skipped_large += 1
+                self.reconciliation_complete = False
                 continue
-            if len(docs) >= max_files:
+            if count >= max_files:
                 raise IngestionError(f"Directory exceeds max_files limit ({max_files})")
 
             raw = resolved.read_bytes()
             rel_posix = path.relative_to(root).as_posix()
-            docs.append(
-                DocumentInput(
+            count += 1
+            yield DocumentInput(
                     tenant_id=tenant_id,
                     collection_id=collection_id,
                     source_uri=f"fs://{rel_posix}",
@@ -79,35 +120,31 @@ class LocalFilesystemConnector:
                     content=raw,
                     metadata={"relative_path": rel_posix, "source_type": "filesystem"},
                     acl=acl,
-                )
             )
-        return docs
 
 
-class GitRepoConnector:
+class GitRepoConnector(_Connector):
     """Indexes tracked files in a local Git repository with latest commit metadata."""
 
     @property
     def source_type(self) -> str:
         return "git"
 
-    async def fetch_documents(self, config: dict[str, Any]) -> list[DocumentInput]:
-        return await asyncio.to_thread(self._fetch_sync, config)
+    async def iter_documents(self, config: dict[str, Any]) -> AsyncIterator[DocumentInput]:
+        items = self._fetch_sync(config)
+        try:
+            while (doc := await asyncio.to_thread(next, items, None)) is not None:
+                yield doc
+        finally:
+            items.close()
 
-    def _fetch_sync(self, config: dict[str, Any]) -> list[DocumentInput]:
+    def _fetch_sync(self, config: dict[str, Any]) -> Generator[DocumentInput, None, None]:
         repo_dir = Path(str(config["repo_dir"])).resolve()
         if not (repo_dir / ".git").exists():
             raise IngestionError(f"Not a git repository: {repo_dir}")
         git = shutil.which("git")
         if git is None:
             raise IngestionError("git executable not found on PATH")
-        proc = subprocess.run(  # noqa: S603 - fixed argv, no shell, validated repo path
-            [git, "-C", str(repo_dir), "-c", "core.fsmonitor=false", "ls-files", "-z"],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=30,
-        )
         head_sha = subprocess.run(  # noqa: S603 - fixed argv, no shell
             [git, "-C", str(repo_dir), "-c", "core.fsmonitor=false", "rev-parse", "--short", "HEAD"],
             capture_output=True,
@@ -122,19 +159,20 @@ class GitRepoConnector:
         max_file_bytes = int(config.get("max_file_bytes", DEFAULT_MAX_FILE_BYTES))
         max_files = int(config.get("max_files", DEFAULT_MAX_FILES))
 
-        docs: list[DocumentInput] = []
-        for rel in sorted(p for p in proc.stdout.split("\0") if p):
+        count = 0
+        for rel in _git_paths(git, repo_dir):
             file_path = (repo_dir / rel).resolve()
             if not file_path.is_file() or not file_path.is_relative_to(repo_dir):
                 continue
             if extensions and file_path.suffix.lower() not in extensions:
                 continue
             if file_path.stat().st_size > max_file_bytes:
+                self.reconciliation_complete = False
                 continue
-            if len(docs) >= max_files:
+            if count >= max_files:
                 raise IngestionError(f"Repository exceeds max_files limit ({max_files})")
-            docs.append(
-                DocumentInput(
+            count += 1
+            yield DocumentInput(
                     tenant_id=tenant_id,
                     collection_id=collection_id,
                     source_uri=f"git://{rel}",
@@ -142,12 +180,10 @@ class GitRepoConnector:
                     content=file_path.read_bytes(),
                     metadata={"git_commit": head_sha, "source_type": "git"},
                     acl=acl,
-                )
             )
-        return docs
 
 
-class SQLTableConnector:
+class SQLTableConnector(_Connector):
     """Attaches to an existing SQLite or PostgreSQL table and maps rows into ACL-aware documents."""
 
     @property
@@ -160,7 +196,7 @@ class SQLTableConnector:
             raise ValidationError(f"Unsafe SQL identifier rejected: {name!r}")
         return name
 
-    async def fetch_documents(self, config: dict[str, Any]) -> list[DocumentInput]:
+    async def iter_documents(self, config: dict[str, Any]) -> AsyncIterator[DocumentInput]:
         dsn = str(config["dsn"])
         table = self._validate_ident(str(config["table"]))
         text_cols = [self._validate_ident(str(c)) for c in config["text_cols"]]
@@ -175,47 +211,49 @@ class SQLTableConnector:
             select_cols.append(acl_col)
         sql = f"SELECT {', '.join(select_cols)} FROM {table} LIMIT ?"
 
-        if dsn.startswith("sqlite:///"):
-            db_file = dsn[len("sqlite:///") :]
-
-
-            def _read_sqlite() -> list[dict[str, Any]]:
-                conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
+        async def iter_rows() -> AsyncIterator[dict[str, Any]]:
+            if dsn.startswith("sqlite:///"):
+                db_file = await asyncio.to_thread(Path(dsn[len("sqlite:///"):]).resolve)
+                conn = sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True, check_same_thread=False)
                 conn.row_factory = sqlite3.Row
                 try:
-                    return [dict(r) for r in conn.execute(sql, (limit,)).fetchall()]
+                    cur = await asyncio.to_thread(conn.execute, sql, (limit,))
+                    while row := await asyncio.to_thread(cur.fetchone):
+                        yield dict(row)
                 finally:
                     conn.close()
+            elif dsn.startswith(("postgres://", "postgresql://")):
+                try:
+                    import psycopg
+                    from psycopg.rows import dict_row
+                except ImportError as exc:
+                    raise IngestionError("PostgreSQL attach requires anchor-rag[postgres].") from exc
+                pg_sql = f"SELECT {', '.join(select_cols)} FROM {table} LIMIT %s"
+                async with await psycopg.AsyncConnection.connect(dsn, row_factory=dict_row) as pg, pg.cursor(name="anchor_source_rows") as cursor:
+                        cursor.itersize = 32
+                        await cursor.execute(pg_sql, (limit,))
+                        async for record in cursor:
+                            yield dict(record)
+            else:
+                raise ValidationError(f"Unsupported SQL DSN scheme: {urlparse(dsn).scheme!r}")
 
-            rows = await asyncio.to_thread(_read_sqlite)
-        elif dsn.startswith(("postgres://", "postgresql://")):
-            try:
-                import psycopg  # type: ignore[import-not-found]
-            except ImportError as exc:
-                raise IngestionError(
-                    "PostgreSQL attach requires optional extra 'anchor-rag[postgres]'."
-                ) from exc
-            pg_sql = f"SELECT {', '.join(select_cols)} FROM {table} LIMIT %s"
-            async with await psycopg.AsyncConnection.connect(dsn) as conn, conn.cursor() as cur:
-                await cur.execute(pg_sql, (limit,))
-                col_names = [desc[0] for desc in cur.description]
-                rows = [dict(zip(col_names, r, strict=True)) for r in await cur.fetchall()]
-        else:
-            raise ValidationError(f"Unsupported SQL DSN scheme: {urlparse(dsn).scheme!r}")
-
-        docs: list[DocumentInput] = []
-        for row in rows:
+        async for row in iter_rows():
             row_id = str(row[id_col])
             parts = [f"{col}: {row[col]}" for col in text_cols if row.get(col) is not None]
             if not parts:
                 continue
-            if acl_col and row.get(acl_col):
-                acl_val = str(row[acl_col])
-                acl = ACL(visibility="restricted", allowed_roles=[acl_val], allowed_users=[acl_val])
+            if acl_col:
+                value = row.get(acl_col)
+                acl_val = str(value).strip() if value is not None else ""
+                kind = config.get("acl_kind", "role")
+                if kind not in {"role", "user"}:
+                    raise ValidationError("acl_kind must be role or user")
+                acl = ACL(visibility="restricted",
+                          allowed_roles=[acl_val] if acl_val and kind == "role" else [],
+                          allowed_users=[acl_val] if acl_val and kind == "user" else [])
             else:
                 acl = ACL(visibility="public")
-            docs.append(
-                DocumentInput(
+            yield DocumentInput(
                     document_id=f"{table}_{row_id}",
                     tenant_id=tenant_id,
                     collection_id=collection_id,
@@ -225,9 +263,7 @@ class SQLTableConnector:
                     mime_type="text/plain",
                     metadata={"table": table, "row_id": row_id, "source_type": "sql_table"},
                     acl=acl,
-                )
             )
-        return docs
 
 
 def _package_version() -> str:
@@ -237,7 +273,7 @@ def _package_version() -> str:
         return "0.1.0"
 
 
-class WebCrawlerConnector:
+class WebCrawlerConnector(_Connector):
     """SSRF-safe and robots.txt-respecting web page fetcher."""
 
     @property
@@ -270,15 +306,15 @@ class WebCrawlerConnector:
             resp = await fetch_pinned(client, target, max_bytes=512 * 1024)
             if resp.status_code == 200:
                 parser.parse(resp.text.splitlines())
-            elif resp.status_code in {401, 403}:
-                parser.disallow_all = True  # type: ignore[attr-defined]
-            else:
+            elif resp.status_code in {404, 410}:
                 parser.allow_all = True  # type: ignore[attr-defined]
+            else:
+                parser.disallow_all = True  # type: ignore[attr-defined]
         except (httpx.HTTPError, AnchorError):
-            parser.allow_all = True  # type: ignore[attr-defined]
+            parser.disallow_all = True  # type: ignore[attr-defined]
         return parser
 
-    async def fetch_documents(self, config: dict[str, Any]) -> list[DocumentInput]:
+    async def iter_documents(self, config: dict[str, Any]) -> AsyncIterator[DocumentInput]:
         urls = [str(u) for u in config.get("urls", [])]
         allowed_domains = config.get("allowed_domains")
         allow_http = bool(config.get("allow_http", False))
@@ -295,7 +331,6 @@ class WebCrawlerConnector:
         collection_id = str(config.get("collection_id", "default"))
         acl = ACL.model_validate(config.get("acl") or {"visibility": "public"})
 
-        docs: list[DocumentInput] = []
         robots_cache: dict[str, RobotFileParser] = {}
         headers = {"User-Agent": user_agent}
         async with httpx.AsyncClient(
@@ -326,11 +361,17 @@ class WebCrawlerConnector:
                         robots_cache[origin] = rp
                     if not rp.can_fetch(user_agent, safe_url):
                         if on_disallow == "skip":
+                            self.reconciliation_complete = False
                             continue
                         raise IngestionError(f"Blocked by robots.txt policy for {safe_url}")
                     delay = rp.crawl_delay(user_agent)
                     if delay is not None and float(delay) > 0:
-                        await asyncio.sleep(min(float(delay), max_crawl_delay_s))
+                        if float(delay) > max_crawl_delay_s:
+                            if on_disallow == "skip":
+                                self.reconciliation_complete = False
+                                continue
+                            raise IngestionError("Required robots.txt delay exceeds crawl budget")
+                        await asyncio.sleep(float(delay))
 
                 target = resolve_pinned_target(
                     safe_url,
@@ -344,8 +385,7 @@ class WebCrawlerConnector:
                 if 300 <= resp.status_code < 400:
                     raise IngestionError(f"Redirects are not followed ({safe_url})")
                 ctype = resp.headers.get("content-type", "text/html").split(";")[0].strip()
-                docs.append(
-                    DocumentInput(
+                yield DocumentInput(
                         tenant_id=tenant_id,
                         collection_id=collection_id,
                         source_uri=safe_url,
@@ -363,32 +403,28 @@ class WebCrawlerConnector:
                             "robots_checked": respect_robots,
                         },
                         acl=acl,
-                    )
                 )
-        return docs
 
 
-class PushApiConnector:
+class PushApiConnector(_Connector):
     """Normalizes direct push payloads into DocumentInput objects."""
 
     @property
     def source_type(self) -> str:
         return "push"
 
-    async def fetch_documents(self, config: dict[str, Any]) -> list[DocumentInput]:
+    async def iter_documents(self, config: dict[str, Any]) -> AsyncIterator[DocumentInput]:
         raw_docs = config.get("documents", [])
         if not isinstance(raw_docs, list):
             raise ValidationError("push source 'documents' must be a list")
         tenant_id = str(config.get("tenant_id", "default"))
         collection_id = str(config.get("collection_id", "default"))
-        docs: list[DocumentInput] = []
         for raw in raw_docs:
             doc = DocumentInput.model_validate(raw)
             # Tenant/collection always come from the (authenticated) sync context, never payload.
             doc.tenant_id = tenant_id
             doc.collection_id = collection_id
-            docs.append(doc)
-        return docs
+            yield doc
 
 
 def get_connector(source_type: str) -> LocalFilesystemConnector | GitRepoConnector | SQLTableConnector | WebCrawlerConnector | PushApiConnector:

@@ -16,6 +16,8 @@ class SQLitePersistentJobQueue:
     """SQLite WAL-backed job queue supporting retries, dead-lettering, and idempotency."""
 
     def __init__(self, db_path: str | Path, *, stale_after_s: float = 900.0) -> None:
+        if stale_after_s <= 0:
+            raise ValueError("Job lease duration must be positive")
         self.db_path = Path(db_path)
         self.stale_after_s = stale_after_s
         self._conn: sqlite3.Connection | None = None
@@ -60,19 +62,20 @@ class SQLitePersistentJobQueue:
                     config_json TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
+                    registration_id TEXT,
                     PRIMARY KEY (tenant_id, source_id)
                 )
                 """
             )
+            self._conn.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(sources)")}
+            if "registration_id" not in columns:
+                self._conn.execute("ALTER TABLE sources ADD COLUMN registration_id TEXT")
+            self._conn.execute("UPDATE sources SET registration_id=lower(hex(randomblob(16))) WHERE registration_id IS NULL")
             # Jobs left 'running' by a crashed process are returned to the queue.
             # Only jobs idle for longer than the stale threshold are reclaimed, so a live worker
             # in another process sharing this database keeps its in-flight jobs.
-            stale_before = (utc_now() - timedelta(seconds=self.stale_after_s)).isoformat()
-            self._conn.execute(
-                "UPDATE jobs SET status = 'pending', updated_at = ? "
-                "WHERE status = 'running' AND updated_at < ?",
-                (utc_now().isoformat(), stale_before),
-            )
+            self._recover_expired(self._conn)
             self._conn.commit()
 
     async def close(self) -> None:
@@ -85,6 +88,14 @@ class SQLitePersistentJobQueue:
         if self._conn is None:
             raise RuntimeError("SQLitePersistentJobQueue must be initialized before use")
         return self._conn
+
+    def _recover_expired(self, conn: sqlite3.Connection, job_id: str | None = None) -> None:
+        now = utc_now()
+        conn.execute(
+            "UPDATE jobs SET status = CASE WHEN attempts >= max_attempts THEN 'dead_letter' ELSE 'pending' END, "
+            "updated_at = ? WHERE status = 'running' AND updated_at <= ? AND (? IS NULL OR job_id = ?)",
+            (now.isoformat(), (now - timedelta(seconds=self.stale_after_s)).isoformat(), job_id, job_id),
+        )
 
     @staticmethod
     def _row_to_job(row: sqlite3.Row) -> JobRecord:
@@ -116,16 +127,6 @@ class SQLitePersistentJobQueue:
     ) -> JobRecord:
         conn = self._require_conn()
         async with self._lock:
-            existing = conn.execute(
-                """
-                SELECT * FROM jobs
-                WHERE tenant_id = ? AND collection_id = ? AND idempotency_key = ?
-                """,
-                (tenant_id, collection_id, idempotency_key),
-            ).fetchone()
-            if existing is not None:
-                return self._row_to_job(existing)
-
             job_id = new_id("job")
             now = utc_now().isoformat()
             conn.execute(
@@ -135,6 +136,7 @@ class SQLitePersistentJobQueue:
                     status, attempts, max_attempts, payload_json, result_json,
                     created_at, updated_at
                 ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, '{}', ?, ?)
+                ON CONFLICT (tenant_id, collection_id, idempotency_key) DO NOTHING
                 """,
                 (
                     job_id,
@@ -149,83 +151,72 @@ class SQLitePersistentJobQueue:
                 ),
             )
             conn.commit()
-            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE tenant_id = ? AND collection_id = ? AND idempotency_key = ?",
+                (tenant_id, collection_id, idempotency_key),
+            ).fetchone()
             assert row is not None
             return self._row_to_job(row)
 
     async def claim_next(self) -> JobRecord | None:
-        conn = self._require_conn()
-        async with self._lock:
-            row = conn.execute(
-                "SELECT * FROM jobs WHERE status = 'pending' ORDER BY created_at ASC LIMIT 1"
-            ).fetchone()
-            if row is None:
-                return None
-            now = utc_now().isoformat()
-            cur = conn.execute(
-                "UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = ? "
-                "WHERE job_id = ? AND status = 'pending'",
-                (now, row["job_id"]),
-            )
-            conn.commit()
-            if cur.rowcount == 0:
-                return None  # another process claimed it first
-            claimed = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (row["job_id"],)).fetchone()
-            assert claimed is not None
-            return self._row_to_job(claimed)
+        return await self._claim()
 
     async def claim(self, job_id: str) -> JobRecord | None:
         """Atomically claim one specific pending job (returns None if it is not pending)."""
+        return await self._claim(job_id)
+
+    async def _claim(self, job_id: str | None = None) -> JobRecord | None:
         conn = self._require_conn()
         async with self._lock:
-            now = utc_now().isoformat()
-            cur = conn.execute(
-                """
-                UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = ?
-                WHERE job_id = ? AND status = 'pending'
-                """,
-                (now, job_id),
-            )
-            conn.commit()
-            if cur.rowcount == 0:
-                return None
-            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            with conn:
+                self._recover_expired(conn, job_id)
+                row = conn.execute(
+                    "UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = ? "
+                    "WHERE job_id = (SELECT job_id FROM jobs WHERE status = 'pending' AND "
+                    "(? IS NULL OR job_id = ?) ORDER BY created_at ASC LIMIT 1) RETURNING *",
+                    (utc_now().isoformat(), job_id, job_id),
+                ).fetchone()
             return self._row_to_job(row) if row is not None else None
 
-    async def mark_completed(self, job_id: str, result: dict[str, Any] | None = None) -> JobRecord | None:
+    async def mark_completed(self, job_id: str, result: dict[str, Any] | None = None, *, attempt: int) -> JobRecord | None:
         conn = self._require_conn()
         async with self._lock:
-            now = utc_now().isoformat()
-            conn.execute(
-                "UPDATE jobs SET status = 'completed', result_json = ?, error_message = NULL, updated_at = ? WHERE job_id = ?",
-                (json.dumps(result or {}), now, job_id),
-            )
-            conn.commit()
-            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            with conn:
+                self._recover_expired(conn, job_id)
+                row = conn.execute(
+                    "UPDATE jobs SET status = 'completed', result_json = ?, error_message = NULL, updated_at = ? "
+                    "WHERE job_id = ? AND status='running' AND attempts=? RETURNING *",
+                    (json.dumps(result or {}), utc_now().isoformat(), job_id, attempt),
+                ).fetchone()
             return self._row_to_job(row) if row is not None else None
 
-    async def mark_failed(self, job_id: str, error_message: str) -> JobRecord | None:
+    async def mark_failed(self, job_id: str, error_message: str, *, attempt: int) -> JobRecord | None:
         conn = self._require_conn()
         async with self._lock:
-            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
-            if row is None:
-                return None
-            next_status = "dead_letter" if row["attempts"] >= row["max_attempts"] else "pending"
-            now = utc_now().isoformat()
-            conn.execute(
-                "UPDATE jobs SET status = ?, error_message = ?, updated_at = ? WHERE job_id = ?",
-                (next_status, error_message[:1000], now, job_id),
-            )
-            conn.commit()
-            updated = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            with conn:
+                self._recover_expired(conn, job_id)
+                updated = conn.execute(
+                    "UPDATE jobs SET status = CASE WHEN attempts >= max_attempts THEN 'dead_letter' ELSE 'pending' END, "
+                    "error_message = ?, updated_at = ? WHERE job_id = ? AND status='running' AND attempts=? RETURNING *",
+                    (error_message[:1000], utc_now().isoformat(), job_id, attempt),
+                ).fetchone()
             return self._row_to_job(updated) if updated is not None else None
+
+    async def renew_lease(self, job_id: str, attempt: int) -> bool:
+        conn = self._require_conn()
+        async with self._lock:
+            with conn:
+                self._recover_expired(conn, job_id)
+                changed = conn.execute("UPDATE jobs SET updated_at=? WHERE job_id=? AND attempts=? AND status='running'",
+                                       (utc_now().isoformat(), job_id, attempt))
+            return changed.rowcount == 1
 
     async def retry_job(self, job_id: str) -> JobRecord | None:
         conn = self._require_conn()
         async with self._lock:
             now = utc_now().isoformat()
             conn.execute(
-                "UPDATE jobs SET status = 'pending', attempts = 0, error_message = NULL, updated_at = ? WHERE job_id = ?",
+                "UPDATE jobs SET status = 'pending', max_attempts = attempts + 3, error_message = NULL, updated_at = ? WHERE job_id = ? AND status IN ('failed', 'dead_letter')",
                 (now, job_id),
             )
             conn.commit()
@@ -235,7 +226,9 @@ class SQLitePersistentJobQueue:
     async def get(self, job_id: str) -> JobRecord | None:
         conn = self._require_conn()
         async with self._lock:
-            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            with conn:
+                self._recover_expired(conn, job_id)
+                row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             return self._row_to_job(row) if row is not None else None
 
     async def list_jobs(
@@ -283,27 +276,23 @@ class SQLitePersistentJobQueue:
         conn = self._require_conn()
         now = utc_now().isoformat()
         async with self._lock:
-            conn.execute(
+            row = conn.execute(
                 """
                 INSERT INTO sources (
-                    tenant_id, source_id, source_type, collection_id, config_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    tenant_id, source_id, source_type, collection_id, config_json, created_at, updated_at, registration_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(tenant_id, source_id) DO UPDATE SET
                     source_type=excluded.source_type,
                     collection_id=excluded.collection_id,
                     config_json=excluded.config_json,
                     updated_at=excluded.updated_at
+                RETURNING *
                 """,
-                (tenant_id, source_id, source_type, collection_id, json.dumps(config), now, now),
-            )
+                (tenant_id, source_id, source_type, collection_id, json.dumps(config), now, now, new_id("reg")),
+            ).fetchone()
             conn.commit()
-        return {
-            "source_id": source_id,
-            "tenant_id": tenant_id,
-            "source_type": source_type,
-            "collection_id": collection_id,
-            "config": config,
-        }
+        assert row is not None
+        return self._row_to_source(row)
 
     @staticmethod
     def _row_to_source(row: sqlite3.Row) -> dict[str, Any]:
@@ -313,6 +302,8 @@ class SQLitePersistentJobQueue:
             "source_type": row["source_type"],
             "collection_id": row["collection_id"],
             "config": json.loads(row["config_json"]),
+            "created_at": row["created_at"],
+            "registration_id": row["registration_id"],
         }
 
     async def get_source(self, tenant_id: str, source_id: str) -> dict[str, Any] | None:
@@ -330,6 +321,31 @@ class SQLitePersistentJobQueue:
                 "SELECT * FROM sources WHERE tenant_id = ? ORDER BY source_id", (tenant_id,)
             ).fetchall()
         return [self._row_to_source(r) for r in rows]
+
+    async def erase_push_documents(self, tenant_id: str, collection_id: str, owner_id: str) -> None:
+        conn = self._require_conn()
+        async with self._lock:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                rows = conn.execute(
+                    "SELECT source_id, config_json FROM sources WHERE tenant_id=? AND collection_id=? AND source_type='push'",
+                    (tenant_id, collection_id),
+                ).fetchall()
+                for row in rows:
+                    config = json.loads(row["config_json"])
+                    docs = config.get("documents")
+                    if not isinstance(docs, list):
+                        continue
+                    retained = [doc for doc in docs if not (
+                        isinstance(doc, dict) and isinstance(doc.get("acl"), dict)
+                        and doc["acl"].get("owner_id") == owner_id
+                    )]
+                    if len(retained) != len(docs):
+                        config["documents"] = retained
+                        conn.execute(
+                            "UPDATE sources SET config_json=?, updated_at=? WHERE tenant_id=? AND source_id=?",
+                            (json.dumps(config), utc_now().isoformat(), tenant_id, row["source_id"]),
+                        )
 
     async def delete_source(self, tenant_id: str, source_id: str) -> bool:
         conn = self._require_conn()

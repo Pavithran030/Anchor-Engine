@@ -116,16 +116,25 @@ class AuthManager:
                 token,
                 self._jwt_secret,
                 algorithms=["HS256"],
-                options={"require": ["exp", "sub"]},
+                options={"require": ["exp", "sub", "tenant_id", "roles"]},
             )
         except jwt.PyJWTError as exc:
             raise AuthenticationError("Invalid or expired bearer token") from exc
 
-        tenant_id = str(claims.get("tenant_id") or "").strip()
-        user_id = str(claims.get("sub") or "").strip()
-        if not tenant_id or not user_id:
+        if not isinstance(claims["tenant_id"], str):
+            raise AuthenticationError("Invalid tenant claim")
+        tenant_id = claims["tenant_id"].strip()
+        subject = claims.get("sub")
+        if not isinstance(subject, str):
+            raise AuthenticationError("Invalid subject claim")
+        user_id = subject.strip()
+        if not tenant_id or not user_id or len(tenant_id) > 128 or len(user_id) > 256:
             raise AuthenticationError("Token missing required tenant_id or sub claims")
-        roles = [str(r) for r in (claims.get("roles") or [])]
+        roles = claims["roles"]
+        if not isinstance(roles, list) or len(roles) > 64 or not all(isinstance(role, str) and 0 < len(role) <= 64 for role in roles):
+            raise AuthenticationError("Invalid roles claim")
+        if not isinstance(claims.get("is_admin", False), bool):
+            raise AuthenticationError("Invalid admin claim")
         is_admin = bool(claims.get("is_admin", False) or ("admin" in roles))
         return Principal(
             tenant_id=tenant_id,

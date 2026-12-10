@@ -163,7 +163,7 @@ async def fetch_pinned(
         await response.aclose()
     return httpx.Response(
         status_code=response.status_code,
-        headers=response.headers,
+        headers={k: v for k, v in response.headers.items() if k.lower() not in {"content-encoding", "content-length"}},
         content=bytes(body),
         request=httpx.Request("GET", target.url),
     )

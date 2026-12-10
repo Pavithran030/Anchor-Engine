@@ -351,13 +351,13 @@ def parse_html_text(text: str) -> ParsedDocument:
         return ParsedDocument(segments=[], mime_type="text/html", parser_tier_used="html")
     try:
         # Parse bytes so XHTML documents with an <?xml encoding=...?> declaration are accepted.
-        tree = lxml_html.fromstring(text.encode("utf-8"))
+        tree = lxml_html.fromstring(text.encode("utf-8"), parser=lxml_html.HTMLParser(encoding="utf-8"))
     except (etree.ParserError, ValueError):
         return ParsedDocument(segments=[], mime_type="text/html", parser_tier_used="html")
     for bad_tag in tree.xpath("//script|//style|//noscript|//nav|//footer"):
         parent = bad_tag.getparent()
         if parent is not None:
-            parent.remove(bad_tag)
+            bad_tag.drop_tree()
 
     segments: list[ParsedSegment] = []
     heading_stack: list[tuple[int, str]] = []
@@ -372,7 +372,7 @@ def parse_html_text(text: str) -> ParsedDocument:
         if joined:
             segments.append(ParsedSegment(text=joined, section_path=current_section(), is_table=False))
 
-    for elem in tree.iter():
+    def visit(elem: Any) -> None:
         tag = str(elem.tag).lower() if isinstance(elem.tag, str) else ""
         if tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
             flush_prose()
@@ -394,15 +394,15 @@ def parse_html_text(text: str) -> ParsedDocument:
                 segments.append(
                     ParsedSegment(text=md_tbl, section_path=current_section(), is_table=True)
                 )
-        elif tag in {"p", "li", "blockquote", "pre"}:
-            # Skip elements nested inside a table already extracted
-            if any(
-                anc.tag in {"table", "p", "li", "blockquote", "pre"} for anc in elem.iterancestors()
-            ):
-                continue
-            txt = " ".join(elem.itertext()).strip()
-            if txt:
-                prose_buf.append(txt)
+        elif isinstance(elem.tag, str):
+            if elem.text and elem.text.strip():
+                prose_buf.append(elem.text.strip())
+            for child in elem:
+                visit(child)
+                if child.tail and child.tail.strip():
+                    prose_buf.append(child.tail.strip())
+
+    visit(tree)
 
     flush_prose()
     if not segments:
@@ -425,15 +425,21 @@ def parse_python_code(text: str, filename: str) -> ParsedDocument:
         )
 
     segments: list[ParsedSegment] = []
+    cursor = 0
     for node in tree.body:
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            start = max(0, (node.lineno or 1) - 1)
+            start = min([node.lineno, *(d.lineno for d in node.decorator_list)]) - 1
+            preamble = "\n".join(lines[cursor:start]).strip()
+            if preamble:
+                segments.append(ParsedSegment(text=preamble, section_path=filename))
             end = node.end_lineno or len(lines)
+            cursor = end
             snippet = "\n".join(lines[start:end]).strip()
             if snippet:
                 segments.append(ParsedSegment(text=snippet, section_path=node.name))
-    if not segments and text.strip():
-        segments.append(ParsedSegment(text=text.strip(), section_path=filename))
+    remainder = "\n".join(lines[cursor:]).strip()
+    if remainder:
+        segments.append(ParsedSegment(text=remainder, section_path=filename))
     return ParsedDocument(segments=segments, mime_type="text/x-python", parser_tier_used="code_ast")
 
 

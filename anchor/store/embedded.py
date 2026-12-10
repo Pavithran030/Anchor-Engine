@@ -36,6 +36,7 @@ from anchor.core.models import (
     ChunkRecord,
     CollectionInfo,
     DocumentRecord,
+    DocumentRevision,
     IndexGeneration,
     Principal,
     ScoredChunk,
@@ -124,6 +125,7 @@ class EmbeddedStore:
         def _init() -> sqlite3.Connection:
             conn = self._connect()
             self._migrate(conn)
+            self._synchronize_active_acls(conn)
             conn.commit()
             return conn
 
@@ -157,6 +159,7 @@ class EmbeddedStore:
 
             def _run() -> T:
                 try:
+                    conn.execute("BEGIN IMMEDIATE")
                     result = fn(conn, *args)
                     conn.commit()
                     return result
@@ -181,6 +184,8 @@ class EmbeddedStore:
     @classmethod
     def _migrate(cls, conn: sqlite3.Connection) -> None:
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if version > SCHEMA_VERSION:
+            raise RuntimeError(f"Database schema {version} exceeds supported version {SCHEMA_VERSION}")
         cls._create_schema(conn)
         if version < 2:
             # v2: chunks_fts.rowid mirrors chunks.rowid for indexed per-document maintenance.
@@ -197,6 +202,49 @@ class EmbeddedStore:
                 """
             )
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    @classmethod
+    def _synchronize_active_acls(cls, conn: sqlite3.Connection) -> None:
+        stale = conn.execute(
+            "SELECT old.tenant_id,old.collection_id,old.generation_id FROM documents old "
+            "JOIN collections col ON col.tenant_id=old.tenant_id AND col.collection_id=old.collection_id "
+            "JOIN documents active ON active.tenant_id=col.tenant_id AND active.collection_id=col.collection_id "
+            "AND active.generation_id=col.active_generation_id AND active.document_id=old.document_id "
+            "WHERE old.generation_id<>active.generation_id AND (old.visibility IS NOT active.visibility "
+            "OR old.owner_id IS NOT active.owner_id OR old.allowed_users_json IS NOT active.allowed_users_json "
+            "OR old.allowed_roles_json IS NOT active.allowed_roles_json) "
+            "UNION SELECT old.tenant_id,old.collection_id,old.generation_id FROM chunks old "
+            "JOIN collections col ON col.tenant_id=old.tenant_id AND col.collection_id=old.collection_id "
+            "JOIN chunks active ON active.tenant_id=col.tenant_id AND active.collection_id=col.collection_id "
+            "AND active.generation_id=col.active_generation_id AND active.document_id=old.document_id "
+            "WHERE old.generation_id<>active.generation_id AND (old.visibility IS NOT active.visibility "
+            "OR old.owner_id IS NOT active.owner_id OR old.allowed_users_json IS NOT active.allowed_users_json "
+            "OR old.allowed_roles_json IS NOT active.allowed_roles_json)"
+        ).fetchall()
+        conn.execute(
+            "UPDATE documents AS old SET visibility=active.visibility,owner_id=active.owner_id, "
+            "allowed_users_json=active.allowed_users_json,allowed_roles_json=active.allowed_roles_json "
+            "FROM collections col JOIN documents active ON active.tenant_id=col.tenant_id "
+            "AND active.collection_id=col.collection_id AND active.generation_id=col.active_generation_id "
+            "WHERE old.tenant_id=col.tenant_id AND old.collection_id=col.collection_id "
+            "AND old.document_id=active.document_id AND old.generation_id<>active.generation_id "
+            "AND (old.visibility IS NOT active.visibility OR old.owner_id IS NOT active.owner_id "
+            "OR old.allowed_users_json IS NOT active.allowed_users_json "
+            "OR old.allowed_roles_json IS NOT active.allowed_roles_json)"
+        )
+        conn.execute(
+            "UPDATE chunks AS old SET visibility=active.visibility,owner_id=active.owner_id, "
+            "allowed_users_json=active.allowed_users_json,allowed_roles_json=active.allowed_roles_json "
+            "FROM collections col JOIN chunks active ON active.tenant_id=col.tenant_id "
+            "AND active.collection_id=col.collection_id AND active.generation_id=col.active_generation_id "
+            "WHERE old.tenant_id=col.tenant_id AND old.collection_id=col.collection_id "
+            "AND old.document_id=active.document_id AND old.generation_id<>active.generation_id "
+            "AND (old.visibility IS NOT active.visibility OR old.owner_id IS NOT active.owner_id "
+            "OR old.allowed_users_json IS NOT active.allowed_users_json "
+            "OR old.allowed_roles_json IS NOT active.allowed_roles_json)"
+        )
+        for row in stale:
+            cls._touch_generation_sync(conn, row["tenant_id"], row["collection_id"], row["generation_id"])
 
     @staticmethod
     def _create_fts(conn: sqlite3.Connection) -> None:
@@ -595,11 +643,14 @@ class EmbeddedStore:
         return await self._write(_c)
 
     def _activate_sync(
-        self, conn: sqlite3.Connection, tenant_id: str, collection_id: str, generation_id: str
+        self, conn: sqlite3.Connection, tenant_id: str, collection_id: str, generation_id: str,
+        expected_collection: CollectionInfo | None = None,
     ) -> CollectionInfo:
         col = self._get_collection_sync(conn, tenant_id, collection_id)
         if col is None:
             raise CollectionNotFoundError(f"Collection not found: {tenant_id}/{collection_id}")
+        if expected_collection is not None and col != expected_collection:
+            raise GenerationNotFoundError("Collection changed during reindex")
         gen_row = conn.execute(
             """
             SELECT * FROM index_generations
@@ -609,6 +660,12 @@ class EmbeddedStore:
         ).fetchone()
         if gen_row is None:
             raise GenerationNotFoundError(f"Generation not found: {generation_id}")
+        if gen_row["status"] == "failed":
+            raise GenerationNotFoundError("Cannot activate a failed generation")
+        if gen_row["status"] == "building":
+            for row in conn.execute("SELECT * FROM documents WHERE tenant_id=? AND collection_id=? AND generation_id=?",
+                                    (tenant_id, collection_id, generation_id)).fetchall():
+                self._apply_acl(conn, tenant_id, collection_id, row["document_id"], self._row_acl(row).model_dump())
         now = utc_now().isoformat()
         if col.active_generation_id != generation_id:
             conn.execute(
@@ -631,10 +688,16 @@ class EmbeddedStore:
         assert updated is not None
         return updated
 
+    async def fail_generation(self, tenant_id: str, collection_id: str, generation_id: str) -> None:
+        def fail(conn: sqlite3.Connection) -> None:
+            conn.execute("UPDATE index_generations SET status='failed' WHERE tenant_id=? AND collection_id=? AND generation_id=? AND status='building'", (tenant_id, collection_id, generation_id))
+        await self._write(fail)
+
     async def activate_generation(
-        self, tenant_id: str, collection_id: str, generation_id: str
+        self, tenant_id: str, collection_id: str, generation_id: str,
+        *, expected_collection: CollectionInfo | None = None,
     ) -> CollectionInfo:
-        return await self._write(self._activate_sync, tenant_id, collection_id, generation_id)
+        return await self._write(self._activate_sync, tenant_id, collection_id, generation_id, expected_collection)
 
     async def rollback_generation(
         self, tenant_id: str, collection_id: str, target_generation_id: str | None = None
@@ -657,6 +720,8 @@ class EmbeddedStore:
                 if prev is None:
                     raise GenerationNotFoundError("No retired generation available to roll back to")
                 target = str(prev["generation_id"])
+            if not conn.execute("SELECT 1 FROM index_generations WHERE tenant_id=? AND collection_id=? AND generation_id=? AND status='retired'", (tenant_id, collection_id, target)).fetchone():
+                raise GenerationNotFoundError("Rollback requires a retired generation")
             return self._activate_sync(conn, tenant_id, collection_id, target)
 
         return await self._write(_r)
@@ -718,11 +783,22 @@ class EmbeddedStore:
         chunks: list[ChunkRecord],
         *,
         generation_id: str | None = None,
+        expected_owner: str | None = None,
+        expected_revision: DocumentRevision | None = None,
     ) -> tuple[int, int]:
         def _u(conn: sqlite3.Connection) -> tuple[int, int]:
             col = self._ensure_collection_sync(conn, document.tenant_id, document.collection_id)
             gen_id = generation_id or document.generation_id or col.active_generation_id
             t_id, c_id, d_id = document.tenant_id, document.collection_id, document.document_id
+            self._check_write(conn, t_id, c_id, d_id, expected_owner, expected_revision)
+            gen = conn.execute("SELECT status FROM index_generations WHERE tenant_id=? AND collection_id=? AND generation_id=?",
+                               (t_id, c_id, gen_id)).fetchone()
+            if gen is None or gen["status"] not in {"active", "building"}:
+                raise GenerationNotFoundError("Writes require an active or building generation")
+            if gen_id == col.active_generation_id:
+                self._apply_acl(conn, t_id, c_id, d_id, document.acl.model_dump())
+            elif expected_owner is not None or expected_revision is not None:
+                raise GenerationNotFoundError("Active generation changed during ingestion")
             conn.execute(
                 """
                 DELETE FROM chunks_fts WHERE rowid IN (
@@ -914,11 +990,13 @@ class EmbeddedStore:
         return await self._read(_q)
 
     async def _delete_where(
-        self, tenant_id: str, collection_id: str, column: str, value: str
+        self, tenant_id: str, collection_id: str, column: str, value: str, expected_owner: str | None = None,
+        expected_revision: DocumentRevision | None = None,
     ) -> int:
         assert column in {"document_id", "source_uri", "owner_id"}
 
         def _d(conn: sqlite3.Connection) -> int:
+            self._check_write(conn, tenant_id, collection_id, value, expected_owner, expected_revision)
             rows = conn.execute(
                 f"""
                 SELECT generation_id, document_id FROM documents
@@ -931,8 +1009,10 @@ class EmbeddedStore:
 
         return await self._write(_d)
 
-    async def delete_document(self, tenant_id: str, collection_id: str, document_id: str) -> int:
-        return await self._delete_where(tenant_id, collection_id, "document_id", document_id)
+    async def delete_document(self, tenant_id: str, collection_id: str, document_id: str, *, expected_owner: str | None = None,
+        expected_revision: DocumentRevision | None = None,
+    ) -> int:
+        return await self._delete_where(tenant_id, collection_id, "document_id", document_id, expected_owner, expected_revision)
 
     async def delete_by_source(self, tenant_id: str, collection_id: str, source_uri: str) -> int:
         return await self._delete_where(tenant_id, collection_id, "source_uri", source_uri)
@@ -941,8 +1021,39 @@ class EmbeddedStore:
         return await self._delete_where(tenant_id, collection_id, "owner_id", owner_id)
 
     async def update_document_acl(
-        self, tenant_id: str, collection_id: str, document_id: str, acl: dict[str, Any]
+        self, tenant_id: str, collection_id: str, document_id: str, acl: dict[str, Any], *, expected_owner: str | None = None,
+        expected_revision: DocumentRevision | None = None,
     ) -> bool:
+        def _u(conn: sqlite3.Connection) -> bool:
+            self._check_write(conn, tenant_id, collection_id, document_id, expected_owner, expected_revision)
+            return self._apply_acl(conn, tenant_id, collection_id, document_id, acl)
+        return await self._write(_u)
+
+    @staticmethod
+    def _check_write(conn: sqlite3.Connection, tenant_id: str, collection_id: str, document_id: str, expected_owner: str | None,
+        expected_revision: DocumentRevision | None = None,
+    ) -> None:
+        from anchor.core.errors import AuthorizationError, DocumentConflictError
+
+        if expected_owner is not None and conn.execute(
+            "SELECT 1 FROM documents WHERE tenant_id=? AND collection_id=? AND document_id=? AND owner_id IS NOT ? LIMIT 1",
+            (tenant_id, collection_id, document_id, expected_owner)
+        ).fetchone():
+            raise AuthorizationError("Document ownership changed")
+
+        if expected_revision is not None:
+            row = conn.execute(
+                "SELECT d.* FROM documents d JOIN collections c "
+                "ON c.tenant_id=d.tenant_id AND c.collection_id=d.collection_id "
+                "AND c.active_generation_id=d.generation_id "
+                "WHERE d.tenant_id=? AND d.collection_id=? AND d.document_id=? AND NOT d.deleted",
+                (tenant_id, collection_id, document_id),
+            ).fetchone()
+            revision = EmbeddedStore._row_to_document(row).revision if row else "absent"
+            if revision != expected_revision:
+                raise DocumentConflictError("Document changed during the request")
+
+    def _apply_acl(self, conn: sqlite3.Connection, tenant_id: str, collection_id: str, document_id: str, acl: dict[str, Any]) -> bool:
         parsed = ACL.model_validate(acl)
         params = (
             parsed.visibility,
@@ -951,42 +1062,39 @@ class EmbeddedStore:
             json.dumps(parsed.allowed_roles),
         )
 
-        def _u(conn: sqlite3.Connection) -> bool:
-            gens = [
-                str(r["generation_id"])
-                for r in conn.execute(
-                    """
-                    SELECT generation_id FROM documents
-                    WHERE tenant_id = ? AND collection_id = ? AND document_id = ?
-                    """,
-                    (tenant_id, collection_id, document_id),
-                ).fetchall()
-            ]
-            if not gens:
-                return False
-            now = utc_now().isoformat()
-            conn.execute(
+        gens = [
+            str(r["generation_id"])
+            for r in conn.execute(
                 """
-                UPDATE documents
-                SET visibility = ?, owner_id = ?, allowed_users_json = ?,
-                    allowed_roles_json = ?, updated_at = ?
+                SELECT generation_id FROM documents
                 WHERE tenant_id = ? AND collection_id = ? AND document_id = ?
                 """,
-                (*params, now, tenant_id, collection_id, document_id),
-            )
-            conn.execute(
-                """
-                UPDATE chunks
-                SET visibility = ?, owner_id = ?, allowed_users_json = ?, allowed_roles_json = ?
-                WHERE tenant_id = ? AND collection_id = ? AND document_id = ?
-                """,
-                (*params, tenant_id, collection_id, document_id),
-            )
-            for gen_id in gens:
-                self._touch_generation_sync(conn, tenant_id, collection_id, gen_id)
-            return True
-
-        return await self._write(_u)
+                (tenant_id, collection_id, document_id),
+            ).fetchall()
+        ]
+        if not gens:
+            return False
+        now = utc_now().isoformat()
+        conn.execute(
+            """
+            UPDATE documents
+            SET visibility = ?, owner_id = ?, allowed_users_json = ?,
+                allowed_roles_json = ?, updated_at = ?
+            WHERE tenant_id = ? AND collection_id = ? AND document_id = ?
+            """,
+            (*params, now, tenant_id, collection_id, document_id),
+        )
+        conn.execute(
+            """
+            UPDATE chunks
+            SET visibility = ?, owner_id = ?, allowed_users_json = ?, allowed_roles_json = ?
+            WHERE tenant_id = ? AND collection_id = ? AND document_id = ?
+            """,
+            (*params, tenant_id, collection_id, document_id),
+        )
+        for gen_id in gens:
+            self._touch_generation_sync(conn, tenant_id, collection_id, gen_id)
+        return True
 
     async def reset_collection(self, tenant_id: str, collection_id: str) -> None:
         def _r(conn: sqlite3.Connection) -> None:
@@ -1246,6 +1354,7 @@ class EmbeddedStore:
         principal: Principal,
         *,
         require_acl: bool = True,
+        generation_id: str | None = None,
     ) -> list[ChunkRecord]:
         if not chunk_ids:
             return []
@@ -1253,7 +1362,7 @@ class EmbeddedStore:
         placeholders = ",".join("?" for _ in chunk_ids)
 
         def _q(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-            gen_id = self._active_generation_sync(conn, tenant_id, collection_id)
+            gen_id = generation_id or self._active_generation_sync(conn, tenant_id, collection_id)
             if gen_id is None:
                 return []
             return conn.execute(

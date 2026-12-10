@@ -11,17 +11,35 @@ re-checked in Python (defense in depth).
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
+import sqlite3
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from anchor.core.errors import AnchorError
 from anchor.core.errors import ValidationError as AnchorValidationError
-from anchor.core.models import ChunkRecord, DocumentRecord, Principal, ScoredChunk
-from anchor.security.acl import _SAFE_META_KEY, is_principal_authorized, validate_metadata_filter
-from anchor.store.embedded import EmbeddedStore
+from anchor.core.models import Principal, ScoredChunk
+from anchor.security.acl import (
+    _SAFE_META_KEY,
+    is_principal_authorized,
+    matches_metadata_filter,
+    validate_metadata_filter,
+)
+from anchor.store.embedded import EmbeddedStore, T
 
 _POINT_NAMESPACE = uuid.UUID("6f1d3c2e-8a4b-4f7e-9c1d-2b5a7e9f0c11")
+
+
+def _metadata_token(key: str, value: Any) -> str:
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return hashlib.sha256(json.dumps([key, value]).encode()).hexdigest()
 
 
 def build_qdrant_acl_filter_dict(
@@ -53,16 +71,8 @@ def build_qdrant_acl_filter_dict(
     for key, value in sorted((metadata_filter or {}).items()):
         if not _SAFE_META_KEY.match(key):
             raise AnchorValidationError(f"Unsupported metadata filter key: {key!r}")
-        path = f"metadata.{key}"
-        if isinstance(value, list):
-            if not value:
-                must.append({"key": "tenant_id", "match": {"any": []}})
-                continue
-            must.append({"key": path, "match": {"any": value}})
-        elif value is None:
-            must.append({"is_null": {"key": path}})
-        else:
-            must.append({"key": path, "match": {"value": value}})
+        values = value if isinstance(value, list) else [value]
+        must.append({"key": "metadata_tokens", "match": {"any": [_metadata_token(key, v) for v in values]}})
     return {"must": must}
 
 
@@ -89,6 +99,8 @@ class QdrantStore(EmbeddedStore):
         self.embedding_dim = embedding_dim
         self._client: Any = None
         self._models: Any = None
+        self._sync_lock = asyncio.Lock()
+        self._sync_ready = False
 
     async def initialize(self) -> None:
         try:
@@ -103,24 +115,86 @@ class QdrantStore(EmbeddedStore):
             self._client = AsyncQdrantClient(location=":memory:")
         else:
             self._client = AsyncQdrantClient(url=self.url, api_key=self.api_key)
-        if not await self._client.collection_exists(self.qdrant_collection):
+        missing = not await self._client.collection_exists(self.qdrant_collection)
+        # Persist the rebuild before creating the remote collection. If the process
+        # stops after creation, the next startup sees the pending changes.
+        await self._prepare_changes(rebuild=missing)
+        if missing:
             await self._client.create_collection(
                 collection_name=self.qdrant_collection,
                 vectors_config=models.VectorParams(size=self.embedding_dim, distance=models.Distance.COSINE),
             )
-            if self.url == ":memory:":
-                return  # payload indexes are a no-op in qdrant-client's local mode
-            for field, schema in (
-                ("tenant_id", models.PayloadSchemaType.KEYWORD),
-                ("collection_id", models.PayloadSchemaType.KEYWORD),
-                ("generation_id", models.PayloadSchemaType.KEYWORD),
-                ("document_id", models.PayloadSchemaType.KEYWORD),
-            ):
-                await self._client.create_payload_index(
-                    self.qdrant_collection, field_name=field, field_schema=schema
-                )
+            if self.url != ":memory:":
+                for field in ("tenant_id", "collection_id", "generation_id", "document_id"):
+                    await self._client.create_payload_index(
+                        self.qdrant_collection, field_name=field,
+                        field_schema=models.PayloadSchemaType.KEYWORD,
+                    )
+        self._sync_ready = True
+        await self._drain_changes()
+
+    async def _prepare_changes(self, *, rebuild: bool) -> None:
+        def setup(conn: sqlite3.Connection) -> None:
+            first_open = conn.execute("SELECT 1 FROM sqlite_master WHERE name='vector_changes'").fetchone() is None
+            conn.execute("CREATE TABLE IF NOT EXISTS vector_changes (revision INTEGER PRIMARY KEY AUTOINCREMENT, "
+                         "tenant_id TEXT, collection_id TEXT, generation_id TEXT, chunk_id TEXT, "
+                         "UNIQUE(tenant_id, collection_id, generation_id, chunk_id))")
+            keys = ("tenant_id", "collection_id", "generation_id", "chunk_id")
+            columns = ", ".join(keys)
+            for event in ("INSERT", "UPDATE", "DELETE"):
+                row = "old" if event == "DELETE" else "new"
+                values = ", ".join(f"{row}.{key}" for key in keys)
+                conn.execute(f"CREATE TRIGGER IF NOT EXISTS vector_change_{event} AFTER {event} ON chunks "
+                             f"WHEN {row}.is_parent=0 BEGIN INSERT INTO vector_changes ({columns}) VALUES ({values}) "
+                             f"ON CONFLICT ({columns}) DO UPDATE SET revision=(SELECT IFNULL(MAX(revision),0)+1 FROM vector_changes); END")
+            if rebuild or first_open:
+                conn.execute(f"INSERT OR REPLACE INTO vector_changes ({columns}) SELECT {columns} FROM chunks WHERE is_parent=0")
+
+        await super()._write(setup)
+
+    async def _write(self, fn: Callable[..., T], *args: Any) -> T:
+        result = await super()._write(fn, *args)
+        if self._sync_ready:
+            await self._drain_changes()
+        return result
+
+    async def _drain_changes(self) -> None:
+        async with self._sync_lock:
+            while True:
+                rows = await self._read(lambda conn: conn.execute(
+                    "SELECT v.revision, v.tenant_id AS t, v.collection_id AS c, v.generation_id AS g, "
+                    "v.chunk_id AS id, ch.* FROM vector_changes v LEFT JOIN chunks ch "
+                    "USING(tenant_id,collection_id,generation_id,chunk_id) ORDER BY v.revision LIMIT 128"
+                ).fetchall())
+                if not rows:
+                    return
+                points, removed = [], []
+                for row in rows:
+                    pid = _point_id(row["t"], row["c"], row["g"], row["id"])
+                    if row["document_id"] is None:
+                        removed.append(pid)
+                        continue
+                    chunk = self._row_to_chunk(row)
+                    payload = {"tenant_id": row["t"], "collection_id": row["c"], "generation_id": row["g"],
+                               "document_id": chunk.document_id, "chunk_id": chunk.chunk_id, "is_parent": False,
+                               "metadata": chunk.metadata, "metadata_tokens": [_metadata_token(k, v) for k, v in chunk.metadata.items()],
+                               **chunk.acl.model_dump()}
+                    if row["embedding_blob"] is None:
+                        # Pre-migration chunks have vectors only in Qdrant.
+                        await self._client.set_payload(self.qdrant_collection, payload, points=[pid], wait=True)
+                    else:
+                        points.append(self._models.PointStruct(id=pid, payload=payload,
+                                      vector=np.frombuffer(row["embedding_blob"], dtype=np.float32).tolist()))
+                if points:
+                    await self._client.upsert(self.qdrant_collection, points=points, wait=True)
+                if removed:
+                    await self._client.delete(self.qdrant_collection, points_selector=removed, wait=True)
+                await super()._write(lambda conn, revisions: conn.executemany(
+                    "DELETE FROM vector_changes WHERE revision=?", revisions
+                ).rowcount, [(r["revision"],) for r in rows])
 
     async def close(self) -> None:
+        self._sync_ready = False
         if self._client is not None:
             await self._client.close()
             self._client = None
@@ -128,174 +202,6 @@ class QdrantStore(EmbeddedStore):
 
     def _filter(self, conditions: dict[str, Any]) -> Any:
         return self._models.Filter.model_validate(conditions)
-
-    async def _delete_points(self, tenant_id: str, collection_id: str, document_ids: list[str]) -> None:
-        if not document_ids:
-            return
-        await self._client.delete(
-            collection_name=self.qdrant_collection,
-            points_selector=self._models.FilterSelector(
-                filter=self._filter(
-                    {
-                        "must": [
-                            {"key": "tenant_id", "match": {"value": tenant_id}},
-                            {"key": "collection_id", "match": {"value": collection_id}},
-                            {"key": "document_id", "match": {"any": document_ids}},
-                        ]
-                    }
-                )
-            ),
-            wait=True,
-        )
-
-    async def _doc_ids_where(self, tenant_id: str, collection_id: str, column: str, value: str) -> list[str]:
-        assert column in {"document_id", "source_uri", "owner_id"}
-
-        def _q(conn: Any) -> list[str]:
-            rows = conn.execute(
-                f"SELECT DISTINCT document_id FROM documents WHERE tenant_id = ? AND collection_id = ? AND {column} = ?",
-                (tenant_id, collection_id, value),
-            ).fetchall()
-            return [str(r["document_id"]) for r in rows]
-
-        return await self._read(_q)
-
-    # ------------------------------------------------------------------ writes
-
-    async def upsert_document_and_chunks(
-        self,
-        document: DocumentRecord,
-        chunks: list[ChunkRecord],
-        *,
-        generation_id: str | None = None,
-    ) -> tuple[int, int]:
-        col = await self.ensure_collection(document.tenant_id, document.collection_id)
-        gen_id = generation_id or document.generation_id or col.active_generation_id
-        t_id, c_id = document.tenant_id, document.collection_id
-        await self._client.delete(
-            collection_name=self.qdrant_collection,
-            points_selector=self._models.FilterSelector(
-                filter=self._filter(
-                    {
-                        "must": [
-                            {"key": "tenant_id", "match": {"value": t_id}},
-                            {"key": "collection_id", "match": {"value": c_id}},
-                            {"key": "generation_id", "match": {"value": gen_id}},
-                            {"key": "document_id", "match": {"value": document.document_id}},
-                        ]
-                    }
-                )
-            ),
-            wait=True,
-        )
-        points = [
-            self._models.PointStruct(
-                id=_point_id(t_id, c_id, gen_id, c.chunk_id),
-                vector=[float(x) for x in c.embedding],
-                payload={
-                    "tenant_id": t_id,
-                    "collection_id": c_id,
-                    "generation_id": gen_id,
-                    "document_id": document.document_id,
-                    "chunk_id": c.chunk_id,
-                    "is_parent": c.is_parent,
-                    "visibility": c.acl.visibility,
-                    "owner_id": c.acl.owner_id,
-                    "allowed_users": list(c.acl.allowed_users),
-                    "allowed_roles": list(c.acl.allowed_roles),
-                    "metadata": c.metadata,
-                },
-            )
-            for c in chunks
-            if c.embedding is not None and not c.is_parent
-        ]
-        if points:
-            await self._client.upsert(collection_name=self.qdrant_collection, points=points, wait=True)
-        # Vectors are served from Qdrant, so SQLite keeps records without embedding blobs.
-        stripped = [c.model_copy(update={"embedding": None}) for c in chunks]
-        return await super().upsert_document_and_chunks(document, stripped, generation_id=gen_id)
-
-    async def _delete_and_sync(self, tenant_id: str, collection_id: str, column: str, value: str) -> int:
-        doc_ids = await self._doc_ids_where(tenant_id, collection_id, column, value)
-        await self._delete_points(tenant_id, collection_id, doc_ids)
-        return await self._delete_where(tenant_id, collection_id, column, value)
-
-    async def delete_document(self, tenant_id: str, collection_id: str, document_id: str) -> int:
-        return await self._delete_and_sync(tenant_id, collection_id, "document_id", document_id)
-
-    async def delete_by_source(self, tenant_id: str, collection_id: str, source_uri: str) -> int:
-        return await self._delete_and_sync(tenant_id, collection_id, "source_uri", source_uri)
-
-    async def delete_by_owner(self, tenant_id: str, collection_id: str, owner_id: str) -> int:
-        return await self._delete_and_sync(tenant_id, collection_id, "owner_id", owner_id)
-
-    async def update_document_acl(
-        self, tenant_id: str, collection_id: str, document_id: str, acl: dict[str, Any]
-    ) -> bool:
-        ok = await super().update_document_acl(tenant_id, collection_id, document_id, acl)
-        if ok:
-            await self._client.set_payload(
-                collection_name=self.qdrant_collection,
-                payload={
-                    "visibility": acl.get("visibility", "restricted"),
-                    "owner_id": acl.get("owner_id"),
-                    "allowed_users": list(acl.get("allowed_users") or []),
-                    "allowed_roles": list(acl.get("allowed_roles") or []),
-                },
-                points=self._filter(
-                    {
-                        "must": [
-                            {"key": "tenant_id", "match": {"value": tenant_id}},
-                            {"key": "collection_id", "match": {"value": collection_id}},
-                            {"key": "document_id", "match": {"value": document_id}},
-                        ]
-                    }
-                ),
-                wait=True,
-            )
-        return ok
-
-    async def reset_collection(self, tenant_id: str, collection_id: str) -> None:
-        await self._client.delete(
-            collection_name=self.qdrant_collection,
-            points_selector=self._models.FilterSelector(
-                filter=self._filter(
-                    {
-                        "must": [
-                            {"key": "tenant_id", "match": {"value": tenant_id}},
-                            {"key": "collection_id", "match": {"value": collection_id}},
-                        ]
-                    }
-                )
-            ),
-            wait=True,
-        )
-        await super().reset_collection(tenant_id, collection_id)
-
-    async def purge_generations(
-        self, tenant_id: str, collection_id: str, *, keep_retired: int = 1
-    ) -> int:
-        before = {g.generation_id for g in await self.list_generations(tenant_id, collection_id)}
-        purged = await super().purge_generations(tenant_id, collection_id, keep_retired=keep_retired)
-        after = {g.generation_id for g in await self.list_generations(tenant_id, collection_id)}
-        gone = sorted(before - after)
-        if gone:
-            await self._client.delete(
-                collection_name=self.qdrant_collection,
-                points_selector=self._models.FilterSelector(
-                    filter=self._filter(
-                        {
-                            "must": [
-                                {"key": "tenant_id", "match": {"value": tenant_id}},
-                                {"key": "collection_id", "match": {"value": collection_id}},
-                                {"key": "generation_id", "match": {"any": gone}},
-                            ]
-                        }
-                    )
-                ),
-                wait=True,
-            )
-        return purged
 
     # ------------------------------------------------------------------ dense retrieval
 
@@ -311,6 +217,7 @@ class QdrantStore(EmbeddedStore):
         require_acl: bool = True,
         generation_id: str | None = None,
     ) -> list[ScoredChunk]:
+        await self._drain_changes()
         if not query_embedding:
             return []
         gen_id = generation_id or await self._read(
@@ -354,6 +261,8 @@ class QdrantStore(EmbeddedStore):
             if chunk is None:
                 continue
             if require_acl and not is_principal_authorized(principal, chunk.acl, tenant_id=tenant_id):
+                continue
+            if not matches_metadata_filter(chunk.metadata, metadata_filter):
                 continue
             rank += 1
             out.append(

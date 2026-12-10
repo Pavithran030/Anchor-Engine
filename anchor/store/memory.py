@@ -15,6 +15,7 @@ from anchor.core.models import (
     ChunkRecord,
     CollectionInfo,
     DocumentRecord,
+    DocumentRevision,
     IndexGeneration,
     Principal,
     ScoredChunk,
@@ -125,15 +126,29 @@ class InMemoryStore:
         self._generations[(tenant_id, collection_id, gen_id)] = gen
         return gen
 
+    async def fail_generation(self, tenant_id: str, collection_id: str, generation_id: str) -> None:
+        gen = self._generations.get((tenant_id, collection_id, generation_id))
+        if gen and gen.status == "building":
+            gen.status = "failed"
+
     async def activate_generation(
-        self, tenant_id: str, collection_id: str, generation_id: str
+        self, tenant_id: str, collection_id: str, generation_id: str,
+        *, expected_collection: CollectionInfo | None = None,
     ) -> CollectionInfo:
         col = await self.get_collection(tenant_id, collection_id)
         if col is None:
             raise CollectionNotFoundError(f"Collection not found: {tenant_id}/{collection_id}")
+        if expected_collection is not None and col != expected_collection:
+            raise GenerationNotFoundError("Collection changed during reindex")
         gen = self._generations.get((tenant_id, collection_id, generation_id))
         if gen is None:
             raise GenerationNotFoundError(f"Generation not found: {generation_id}")
+        if gen.status == "failed":
+            raise GenerationNotFoundError("Cannot activate a failed generation")
+        if gen.status == "building":
+            for (t, c, g, doc_id), doc in self._documents.items():
+                if (t, c, g) == (tenant_id, collection_id, generation_id):
+                    await self.update_document_acl(t, c, doc_id, doc.acl.model_dump())
         prev_gen = self._generations.get((tenant_id, collection_id, col.active_generation_id))
         if prev_gen is not None and prev_gen.generation_id != generation_id:
             prev_gen.status = "retired"
@@ -161,6 +176,9 @@ class InMemoryStore:
                 raise GenerationNotFoundError("No retired generation available to roll back to")
             candidates.sort(key=lambda item: (item[1].activated_at or item[1].created_at, item[0]), reverse=True)
             target_generation_id = candidates[0][1].generation_id
+        gen = self._generations.get((tenant_id, collection_id, target_generation_id))
+        if gen is None or gen.status != "retired":
+            raise GenerationNotFoundError("Rollback requires a retired generation")
         return await self.activate_generation(tenant_id, collection_id, target_generation_id)
 
     async def list_generations(self, tenant_id: str, collection_id: str) -> list[IndexGeneration]:
@@ -177,10 +195,22 @@ class InMemoryStore:
         chunks: list[ChunkRecord],
         *,
         generation_id: str | None = None,
+        expected_owner: str | None = None,
+        expected_revision: DocumentRevision | None = None,
     ) -> tuple[int, int]:
         col = await self.ensure_collection(document.tenant_id, document.collection_id)
         gen_id = generation_id or document.generation_id or col.active_generation_id
-        doc_copy = document.model_copy(update={"generation_id": gen_id, "chunk_count": len(chunks)})
+        self._check_write(document.tenant_id, document.collection_id, document.document_id, expected_owner, expected_revision)
+        gen = self._generations.get((document.tenant_id, document.collection_id, gen_id))
+        if gen is None or gen.status not in {"active", "building"}:
+            raise GenerationNotFoundError("Writes require an active or building generation")
+        if gen_id == col.active_generation_id:
+            await self.update_document_acl(document.tenant_id, document.collection_id, document.document_id, document.acl.model_dump())
+        elif expected_owner is not None or expected_revision is not None:
+            raise GenerationNotFoundError("Active generation changed during ingestion")
+        doc_copy = document.model_copy(update={
+            "generation_id": gen_id, "chunk_count": len(chunks), "updated_at": utc_now(),
+        })
         self._documents[(doc_copy.tenant_id, doc_copy.collection_id, gen_id, doc_copy.document_id)] = doc_copy
 
         # Remove existing chunks for this document in this generation
@@ -286,7 +316,28 @@ class InMemoryStore:
             self._refresh_generation(tenant_id, collection_id, gen_id)
         return len({doc_id for _, doc_id in touched})
 
-    async def delete_document(self, tenant_id: str, collection_id: str, document_id: str) -> int:
+    def _check_write(self, tenant_id: str, collection_id: str, document_id: str, expected_owner: str | None,
+        expected_revision: DocumentRevision | None = None,
+    ) -> None:
+        from anchor.core.errors import AuthorizationError, DocumentConflictError
+
+        if expected_owner is not None and any(
+            d.acl.owner_id != expected_owner for (t, c, _, doc), d in self._documents.items()
+            if (t, c, doc) == (tenant_id, collection_id, document_id)
+        ):
+            raise AuthorizationError("Document ownership changed")
+
+        if expected_revision is not None:
+            collection = self._collections.get((tenant_id, collection_id))
+            doc = self._documents.get((tenant_id, collection_id, collection.active_generation_id, document_id)) if collection else None
+            revision = doc.revision if doc is not None and not doc.deleted else "absent"
+            if revision != expected_revision:
+                raise DocumentConflictError("Document changed during the request")
+
+    async def delete_document(self, tenant_id: str, collection_id: str, document_id: str, *, expected_owner: str | None = None,
+        expected_revision: DocumentRevision | None = None,
+    ) -> int:
+        self._check_write(tenant_id, collection_id, document_id, expected_owner, expected_revision)
         return await self._delete_matching(
             tenant_id, collection_id, lambda d: d.document_id == document_id
         )
@@ -302,8 +353,10 @@ class InMemoryStore:
         )
 
     async def update_document_acl(
-        self, tenant_id: str, collection_id: str, document_id: str, acl: dict[str, Any]
+        self, tenant_id: str, collection_id: str, document_id: str, acl: dict[str, Any], *, expected_owner: str | None = None,
+        expected_revision: DocumentRevision | None = None,
     ) -> bool:
+        self._check_write(tenant_id, collection_id, document_id, expected_owner, expected_revision)
         parsed_acl = ACL.model_validate(acl)
         gens = {
             k[2]
@@ -515,13 +568,14 @@ class InMemoryStore:
         principal: Principal,
         *,
         require_acl: bool = True,
+        generation_id: str | None = None,
     ) -> list[ChunkRecord]:
         col = await self.get_collection(tenant_id, collection_id)
         if col is None:
             return []
         out: list[ChunkRecord] = []
         for cid in chunk_ids:
-            chunk = self._chunks.get((tenant_id, collection_id, col.active_generation_id, cid))
+            chunk = self._chunks.get((tenant_id, collection_id, generation_id or col.active_generation_id, cid))
             if chunk is None:
                 continue
             if require_acl and not is_principal_authorized(principal, chunk.acl, tenant_id=tenant_id):

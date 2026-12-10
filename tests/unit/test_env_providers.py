@@ -8,15 +8,16 @@ from pathlib import Path
 import httpx
 import pytest
 
-from anchor.core.config import PipelineConfig, load_anchor_env
-from anchor.core.errors import ProviderError
+from anchor.core.config import PipelineConfig, ProviderSpec, load_anchor_env
+from anchor.core.errors import ConfigError, ProviderError, ValidationError
 from anchor.core.models import ACL, DocumentInput
 from anchor.generate.providers import (
     GeminiProvider,
     GroqProvider,
+    StaticTestProvider,
     auto_discover_providers,
 )
-from anchor.retrieve.embedders import GeminiEmbedder, build_embedder
+from anchor.retrieve.embedders import GeminiEmbedder, HashDenseEmbedder, build_embedder
 from anchor.sdk.engine import AnchorEngine
 
 
@@ -67,6 +68,92 @@ def test_auto_discover_providers_selects_based_on_env_availability(
     monkeypatch.setenv("ANCHOR_PROVIDER_PREFERENCE", "groq,gemini")
     swapped = auto_discover_providers()
     assert [p.name for p in swapped] == ["groq", "gemini"]
+
+
+@pytest.mark.unit
+def test_explicit_provider_families_are_excluded_before_environment_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANCHOR_PROVIDER_PREFERENCE", "Google,gemini,OpenAI_Compatible,openai,groq")
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-gemini")
+    monkeypatch.setenv("GEMINI_DATA_POLICY", "invalid")
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-openai")
+    monkeypatch.setenv("OPENAI_DATA_POLICY", "invalid")
+    monkeypatch.setenv("GROQ_API_KEY", "synthetic-groq")
+    monkeypatch.setenv("GROQ_DATA_POLICY", "public-free-tier")
+    cfg = PipelineConfig()
+    cfg.store.backend = "memory"
+    cfg.generation.providers = [
+        ProviderSpec(name="disabled-company-gemini", type="gemini", enabled=False),
+        ProviderSpec(name="explicit-openai", type="openai_compatible", policy="trusted-cloud"),
+    ]
+    engine = AnchorEngine(config=cfg)
+    assert [(provider.name, provider.policy) for provider in engine.providers] == [
+        ("explicit-openai", "trusted-cloud"), ("groq", "public-free-tier"),
+    ]
+    with pytest.raises(ConfigError, match="Invalid GEMINI_DATA_POLICY"):
+        auto_discover_providers(preferred_order=["google"])
+
+
+@pytest.mark.unit
+def test_ollama_discovery_defaults_to_local_only_on_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OLLAMA_MODEL", "local-test-model")
+    monkeypatch.delenv("OLLAMA_DATA_POLICY", raising=False)
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://[::1]:11434")
+    assert auto_discover_providers(preferred_order=["ollama"])[0].policy == "local"
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "https://models.example.test")
+    assert auto_discover_providers(preferred_order=["ollama"])[0].policy == "trusted-cloud"
+    monkeypatch.setenv("OLLAMA_DATA_POLICY", "public-free-tier")
+    assert auto_discover_providers(preferred_order=["ollama"])[0].policy == "public-free-tier"
+
+
+@pytest.mark.unit
+async def test_local_collection_cannot_call_network_providers(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def cloud_response(*args, **kwargs) -> str:
+        calls.append("cloud generation")
+        return "A cloud response."
+
+    class RecordingEmbedder(HashDenseEmbedder):
+        async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            calls.append("embedding documents")
+            return await super().embed_documents(texts)
+
+        async def embed_query(self, query: str) -> list[float]:
+            calls.append("embedding query")
+            return await super().embed_query(query)
+
+    cfg = PipelineConfig()
+    cfg.store.backend = "memory"
+    cfg.store.data_dir = str(tmp_path)
+    cfg.ingestion.contextualize.enabled = True
+    cfg.security.allowed_provider_policies = ["local", "trusted-cloud"]
+    async with AnchorEngine(
+        config=cfg, providers=[StaticTestProvider(policy="trusted-cloud", handler=cloud_response)],
+        embedder=RecordingEmbedder(),
+    ) as engine:
+        await engine.store.update_collection_settings("default", "default", {"allowed_provider_policies": ["local"]})
+        await engine.ingest_text("The private archive contains technical records.", visibility="public")
+        await engine.answer("What does the private archive contain?")
+        async for _ in engine.stream_answer("What records does the archive contain?"):
+            pass
+        assert "cloud generation" not in calls
+        assert "embedding documents" in calls
+        await engine.store.update_collection_settings(
+            "default", "default", {"allowed_provider_policies": ["local", "trusted-cloud"]},
+        )
+        await engine.ingest_text("Another document for contextualization.", display_name="other.txt", visibility="public")
+        assert "cloud generation" in calls
+        await engine.store.update_collection_settings("default", "default", {"allowed_provider_policies": ["local"]})
+        calls.clear()
+        cfg.retrieval.embedder.provider = "gemini"
+        with pytest.raises(ValidationError, match="disallows network retrieval"):
+            await engine.ingest_text("Do not send this document.")
+        with pytest.raises(ValidationError, match="disallows network retrieval"):
+            await engine.search("Do not send this query.")
+        assert calls == []
 
 
 @pytest.mark.unit

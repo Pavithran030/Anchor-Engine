@@ -54,11 +54,16 @@ def init(
     collection: Annotated[str, typer.Option("--collection", help="Default collection name")] = "default",
 ) -> None:
     """Initialize a local Anchor workspace with pipeline.yaml and .anchor_data/."""
+    directory = directory.resolve()
     directory.mkdir(parents=True, exist_ok=True)
     cfg = PipelineConfig(collection=collection)
     cfg.store.data_dir = str((directory / ".anchor_data").as_posix())
     cfg_file = directory / "pipeline.yaml"
-    cfg_file.write_text(dump_pipeline_config_yaml(cfg), encoding="utf-8")
+    try:
+        with cfg_file.open("x", encoding="utf-8") as stream:
+            stream.write(dump_pipeline_config_yaml(cfg))
+    except FileExistsError as exc:
+        raise typer.BadParameter(f"Configuration already exists at {cfg_file}") from exc
     (directory / ".anchor_data").mkdir(parents=True, exist_ok=True)
     typer.echo(f"Initialized Anchor config at {cfg_file}")
 
@@ -119,7 +124,7 @@ def serve(
 def ingest(
     path: Annotated[Path, typer.Argument(help="File or directory to ingest")],
     config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
-    collection: Annotated[str, typer.Option("--collection")] = "default",
+    collection: Annotated[str | None, typer.Option("--collection")] = None,
     tenant: Annotated[str, typer.Option("--tenant")] = "default",
     visibility: Annotated[str, typer.Option("--visibility", help="public | private | restricted")] = "public",
     owner: Annotated[str | None, typer.Option("--owner", help="Owner user id for the ingested documents")] = None,
@@ -130,6 +135,7 @@ def ingest(
         typer.echo(f"--visibility must be one of {', '.join(_VISIBILITIES)}", err=True)
         raise typer.Exit(code=2)
     cfg = _load_cfg(config)
+    collection = collection or cfg.collection
 
     async def _run() -> None:
         engine = AnchorEngine(config=cfg)
@@ -184,11 +190,12 @@ def attach(
     id_col: Annotated[str, typer.Option("--id-col", help="Primary key column")] = "id",
     acl_col: Annotated[str | None, typer.Option("--acl-col", help="Optional ACL tenant/org column")] = None,
     config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
-    collection: Annotated[str, typer.Option("--collection")] = "default",
+    collection: Annotated[str | None, typer.Option("--collection")] = None,
     tenant: Annotated[str, typer.Option("--tenant")] = "default",
 ) -> None:
     """Attach an existing SQLite or PostgreSQL table directly to an Anchor collection."""
     cfg = _load_cfg(config)
+    collection = collection or cfg.collection
     cols = [c.strip() for c in text_cols.split(",") if c.strip()]
 
     async def _run() -> None:
@@ -220,7 +227,7 @@ def attach(
 def search(
     query: Annotated[str, typer.Argument(help="Search query")],
     config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
-    collection: Annotated[str, typer.Option("--collection")] = "default",
+    collection: Annotated[str | None, typer.Option("--collection")] = None,
     tenant: Annotated[str, typer.Option("--tenant")] = "default",
     user: Annotated[str, typer.Option("--user")] = "cli-user",
     roles: Annotated[str, typer.Option("--roles")] = "",
@@ -228,6 +235,7 @@ def search(
 ) -> None:
     """Run hybrid retrieval + reranking from the CLI."""
     cfg = _load_cfg(config)
+    collection = collection or cfg.collection
     role_list = [r.strip() for r in roles.split(",") if r.strip()]
 
     async def _run() -> None:
@@ -251,7 +259,7 @@ def search(
 def ask(
     query: Annotated[str, typer.Argument(help="Question to answer")],
     config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
-    collection: Annotated[str, typer.Option("--collection")] = "default",
+    collection: Annotated[str | None, typer.Option("--collection")] = None,
     tenant: Annotated[str, typer.Option("--tenant")] = "default",
     user: Annotated[str, typer.Option("--user")] = "cli-user",
     roles: Annotated[str, typer.Option("--roles")] = "",
@@ -259,6 +267,7 @@ def ask(
 ) -> None:
     """Ask a question using Anchor's full adaptive CRAG pipeline."""
     cfg = _load_cfg(config)
+    collection = collection or cfg.collection
     role_list = [r.strip() for r in roles.split(",") if r.strip()]
 
     async def _run() -> None:
@@ -289,12 +298,13 @@ def ask(
 def eval_cmd(
     eval_set: Annotated[Path, typer.Option("--set", help="Path to golden .jsonl or .json eval set")],
     config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
-    collection: Annotated[str, typer.Option("--collection")] = "default",
+    collection: Annotated[str | None, typer.Option("--collection")] = None,
     tenant: Annotated[str, typer.Option("--tenant")] = "default",
     fail_under: Annotated[str | None, typer.Option("--fail-under", help="Comma-separated thresholds, e.g. recall@20=0.85,router_acc=0.90")] = None,
 ) -> None:
     """Evaluate Anchor quality/cost/latency metrics with optional CI threshold gate."""
     cfg = _load_cfg(config)
+    collection = collection or cfg.collection
     items = load_eval_dataset(eval_set)
 
     async def _run() -> int:
@@ -308,9 +318,13 @@ def eval_cmd(
             if fail_under:
                 thresholds: dict[str, float] = {}
                 for part in fail_under.split(","):
-                    if "=" in part:
-                        k, v = part.split("=", 1)
+                    if "=" not in part:
+                        raise typer.BadParameter("Threshold must be metric=value")
+                    k, v = part.split("=", 1)
+                    try:
                         thresholds[k.strip()] = float(v.strip())
+                    except ValueError as exc:
+                        raise typer.BadParameter("Threshold must be numeric") from exc
                 failures = check_ci_thresholds(report, thresholds)
                 if failures:
                     for msg in failures:
@@ -330,12 +344,13 @@ def autotune(
     eval_set: Annotated[Path, typer.Option("--set", help="Path to golden .jsonl or .json eval set")],
     corpus_dir: Annotated[Path, typer.Option("--corpus", help="Directory of corpus files to tune over")],
     config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
-    collection: Annotated[str, typer.Option("--collection")] = "default",
+    collection: Annotated[str | None, typer.Option("--collection")] = None,
     out_yaml: Annotated[Path | None, typer.Option("--out", help="Optional path to save recommended YAML")] = None,
     max_trials: Annotated[int, typer.Option("--max-trials")] = 4,
 ) -> None:
     """Run AutoTune v1 Pareto search across chunking, fusion weights, and confidence threshold τ."""
     cfg = _load_cfg(config)
+    collection = collection or cfg.collection
     items = load_eval_dataset(eval_set)
 
     async def _run() -> None:
@@ -361,13 +376,14 @@ def autotune(
 
 @app.command()
 def rollback(
-    collection: Annotated[str, typer.Option("--collection")] = "default",
+    collection: Annotated[str | None, typer.Option("--collection")] = None,
     tenant: Annotated[str, typer.Option("--tenant")] = "default",
     generation_id: Annotated[str | None, typer.Option("--generation", help="Target generation ID (defaults to previous retired)")] = None,
     config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
 ) -> None:
     """Atomically roll back a collection's active index generation."""
     cfg = _load_cfg(config)
+    collection = collection or cfg.collection
 
     async def _run() -> None:
         engine = AnchorEngine(config=cfg)
@@ -487,19 +503,20 @@ def erase(
 
 @app.command(name="purge-generations")
 def purge_generations(
-    collection: Annotated[str, typer.Option("--collection")] = "default",
+    collection: Annotated[str | None, typer.Option("--collection")] = None,
     tenant: Annotated[str, typer.Option("--tenant")] = "default",
     keep: Annotated[int, typer.Option("--keep", help="Retired generations to keep for rollback")] = 1,
     config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
 ) -> None:
     """Physically delete old retired index generations to reclaim disk space."""
     cfg = _load_cfg(config)
+    collection = collection or cfg.collection
 
     async def _run() -> None:
         engine = AnchorEngine(config=cfg)
         await engine.initialize(warmup=False)
         try:
-            purged = await engine.store.purge_generations(tenant, collection, keep_retired=keep)
+            purged = await engine.purge_generations(tenant, collection, keep_retired=keep)
             typer.echo(f"Purged {purged} retired generation(s) from {tenant}/{collection}")
         finally:
             await engine.close()

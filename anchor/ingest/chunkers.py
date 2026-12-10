@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from typing import Any
 
 from anchor.core.config import ChunkerConfig
@@ -106,6 +107,7 @@ def chunk_parsed_document(
 ) -> list[ChunkRecord]:
     """Chunk a ParsedDocument into deterministic child (and optional parent) ChunkRecords."""
     chunks: list[ChunkRecord] = []
+    source_key = json.dumps([document_id, source_uri], ensure_ascii=False)
     child_pos = 0
     parent_pos = 0
 
@@ -113,7 +115,7 @@ def chunk_parsed_document(
         for seg in parsed_doc.segments:
             for piece in _segment_to_pieces(seg, config.size, config.overlap):
                 cid = deterministic_chunk_id(
-                    tenant_id, collection_id, source_uri, seg.page, child_pos, piece
+                    tenant_id, collection_id, source_key, seg.page, child_pos, piece
                 )
                 shash = hashlib.sha256(piece.encode("utf-8")).hexdigest()[:24]
                 meta = {**base_metadata, **seg.metadata, "is_table": seg.is_table}
@@ -150,7 +152,7 @@ def chunk_parsed_document(
         )
         for p_piece in parent_pieces:
             p_id = deterministic_chunk_id(
-                tenant_id, collection_id, f"{source_uri}#parent", seg.page, parent_pos, p_piece
+                tenant_id, collection_id, f"{source_key}#parent", seg.page, parent_pos, p_piece
             )
             p_hash = hashlib.sha256(p_piece.encode("utf-8")).hexdigest()[:24]
             meta = {**base_metadata, **seg.metadata, "is_table": seg.is_table}
@@ -184,7 +186,7 @@ def chunk_parsed_document(
             )
             for c_piece in child_pieces:
                 c_id = deterministic_chunk_id(
-                    tenant_id, collection_id, source_uri, seg.page, child_pos, c_piece
+                    tenant_id, collection_id, source_key, seg.page, child_pos, c_piece
                 )
                 c_hash = hashlib.sha256(c_piece.encode("utf-8")).hexdigest()[:24]
                 chunks.append(

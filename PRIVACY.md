@@ -31,6 +31,7 @@ This document describes how `anchor-rag` handles user data, telemetry, PII, acce
   - `"redact"` (recommended for shared corpora): replaces detected spans with `[REDACTED_*]` before chunk storage and embedding.
   - `"block"`: rejects documents containing detected PII.
   - `"detect"`: records warnings in `IngestResult.warnings` without altering content.
+- The gate scans extracted text, section labels, and the display name used in citations and model context. The store preserves caller metadata, source identifiers, URLs, and ACL principal IDs exactly because they drive filtering, linking, and access control. Keep sensitive values out of metadata and URLs that will be exposed to readers.
 
 ## 5. Right to Erasure (GDPR Art. 17 / CCPA)
 
@@ -45,3 +46,7 @@ Finer-grained deletion is also available:
 ## 6. External LLM Data Egress (`allowed_provider_policies`)
 
 Use `security.allowed_provider_policies` and per-collection `allowed_provider_policies` (`local`, `trusted-cloud`, `public-free-tier`) to ensure sensitive collections only use approved local or enterprise-contracted providers.
+
+Contextualization and generation use the intersection of the two policies. Network embedding adapters and hosted reranking require `trusted-cloud` in both policies. Use an in-process embedder and reranker for a collection restricted to `local`.
+
+Erasure removes matching owned documents from registered push payloads. Operators must also erase or exclude subject data in upstream files, Git repositories, websites and SQL sources before the next sync, and apply their retention policy to backups.

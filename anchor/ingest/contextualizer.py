@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Set
 
 from anchor.core.interfaces import LLMProvider
 from anchor.core.models import ChunkRecord
@@ -16,7 +17,7 @@ class ChunkContextualizer:
     def __init__(self, *, llm: LLMProvider | None = None, max_chunks_per_doc: int = 50) -> None:
         self.llm = llm
         self.max_chunks_per_doc = max_chunks_per_doc
-        self._cache: dict[str, str] = {}
+
 
     async def contextualize(
         self,
@@ -24,7 +25,9 @@ class ChunkContextualizer:
         *,
         document_title: str,
         doc_gist: str = "",
+        allowed_policies: Set[str] | None = None,
     ) -> list[ChunkRecord]:
+        cache: dict[str, str] = {}
         budget_used = 0
         for chunk in chunks:
             if chunk.is_parent:
@@ -32,8 +35,8 @@ class ChunkContextualizer:
             cache_key = hashlib.sha256(
                 f"{document_title}|{chunk.section_path}|{chunk.text}".encode()
             ).hexdigest()
-            if cache_key in self._cache:
-                chunk.contextualized_text = self._cache[cache_key]
+            if cache_key in cache:
+                chunk.contextualized_text = cache[cache_key]
                 continue
 
             if budget_used >= self.max_chunks_per_doc:
@@ -42,7 +45,8 @@ class ChunkContextualizer:
             prefix_parts = [f"Document: {document_title}"]
             if chunk.section_path:
                 prefix_parts.append(f"Section: {chunk.section_path}")
-            if self.llm is not None and self.llm.is_configured():
+            if (self.llm is not None and self.llm.is_configured()
+                    and (allowed_policies is None or self.llm.policy in allowed_policies)):
                 try:
                     summary = await self.llm.generate(
                         [
@@ -66,7 +70,7 @@ class ChunkContextualizer:
                 prefix_parts.append(f"Context: {doc_gist[:140]}")
 
             contextualized = "[" + " | ".join(prefix_parts) + "]\n" + chunk.text
-            self._cache[cache_key] = contextualized
+            cache[cache_key] = contextualized
             chunk.contextualized_text = contextualized
             budget_used += 1
 

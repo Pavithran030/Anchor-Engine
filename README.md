@@ -73,7 +73,7 @@ anchor serve                                # http://127.0.0.1:8000  (console at
 |---|---|---|
 | API keys | `ANCHOR_API_KEYS="key:tenant:user:role1,role2;key2:..."`, header `X-API-Key` | the key's entry |
 | JWT (HS256) | `ANCHOR_JWT_SECRET` (≥ 32 bytes), header `Authorization: Bearer …` (`sub`, `tenant_id`, `roles`, `exp` required) | token claims |
-| Operator | `ANCHOR_ADMIN_KEY`, header `X-Admin-Key` | grants tenant admin; required for `/v1/admin/*` and `/metrics` |
+| Operator | `ANCHOR_ADMIN_KEY`, header `X-Admin-Key` | grants tenant admin; required for `/v1/admin/*`, `/v1/metrics`, and `/metrics` when `public_metrics` is disabled |
 | Local development | `anchor serve` on a loopback address with **no** keys configured, or `ANCHOR_ALLOW_ANONYMOUS=1` | `X-Tenant-Id` / `X-User-Id` / `X-Roles` headers (never grants admin) |
 
 Anonymous mode is switched off automatically as soon as any API key or JWT secret exists, and `anchor serve --host 0.0.0.0` refuses to start anonymously.
@@ -82,7 +82,9 @@ Anonymous mode is switched off automatically as soon as any API key or JWT secre
 
 * Every `/v1` call is scoped to the caller's tenant; reads are filtered by document ACLs inside the query.
 * Ingested documents are owned by the caller. Only the owner or a tenant admin (an `admin` role credential or the admin key) can overwrite, re-permission, or delete a document.
-* Collection settings, rollbacks, source connectors, job retries, `/v1/metrics`, and AutoTune need tenant admin.
+* Run one API worker per deployment. Jobs, source registrations, audit records and rate limits depend on local process or filesystem state, including when PostgreSQL and Redis are configured.
+* Use the running server's `/v1/admin/generations/purge` endpoint to prune index history while serving queries. It waits for in-flight queries on that collection. Run the standalone purge CLI when the index is offline.
+* Collection settings, rollbacks, source connectors, job retries, and AutoTune need tenant admin.
 * Eval runs are stored per tenant, and non-admin eval items always run as the caller (items cannot impersonate another user or role).
 
 ### Connectors over the API
@@ -100,6 +102,10 @@ security:
 
 Web fetches are HTTPS-only, never follow redirects, are pinned to a validated public IP (DNS-rebinding safe), honour `robots.txt`, and are size-capped.
 
+Each registered source owns its own document IDs. A complete sync removes that source's documents that are absent from its input. An incomplete sync, including one with files skipped by the size limit or URLs skipped by the robots policy, retains previously indexed documents.
+
+If you indexed registered sources before source IDs were tracked, sync them into a fresh collection, verify the new index, and switch clients to it before retiring the old collection. Old records may share the same URI across multiple sources, so a sync cannot safely attribute and delete them.
+
 ---
 
 ## Scaling out
@@ -114,6 +120,8 @@ cache:
 ```
 
 `backend: qdrant` takes `store.url` (`http://qdrant:6333`, or `:memory:` for tests). Every backend passes the same conformance suite (`tests/contract`), including erasure and ACL changes that apply to every index generation.
+
+Qdrant writes are recorded in the SQLite store and replayed if the vector service is unavailable. Keep the SQLite store with its Qdrant collection. Anchor can restore vectors stored in SQLite if that collection needs to be recreated. Older Qdrant indexes that stored vectors only in Qdrant require a backup or a reindex from the original documents if the vector collection is lost.
 
 Performance of the embedded store (3,000 documents, 384-d vectors, this release vs the previous commit):
 
@@ -131,6 +139,7 @@ Performance of the embedded store (3,000 documents, 384-d vectors, this release 
 Copy [`.env.example`](.env.example) to `.env` in the working directory. Anchor loads only that file (never parent directories), with `override=False`, and cascades across whichever providers have keys, in `ANCHOR_PROVIDER_PREFERENCE` order (default `gemini,groq,openai,anthropic,ollama`).
 
 * Providers are tagged with a data policy (`local`, `trusted-cloud`, `public-free-tier`). Free API tiers may use prompts for training: tag them with e.g. `GEMINI_DATA_POLICY=public-free-tier` so policy-restricted collections never send data there.
+* An explicit provider entry controls its provider family, even if its name is custom or it is disabled. Environment discovery skips the family and its aliases. Discovered Ollama endpoints default to `local` on loopback and `trusted-cloud` elsewhere. Set `OLLAMA_DATA_POLICY` to classify a deployment explicitly.
 * With no provider keys, retrieval still works and answers fall back to verbatim, cited excerpts.
 
 ---

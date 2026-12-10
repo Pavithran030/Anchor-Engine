@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import uuid
 from pathlib import Path
@@ -28,9 +29,13 @@ async def backend(request: pytest.FixtureRequest, tmp_path: Path) -> CacheBacken
 
         b = RedisCacheBackend(url, prefix=f"anchor-test-{uuid.uuid4().hex[:8]}")
     await b.initialize()  # type: ignore[attr-defined]
-    yield b
-    await b.flush_all()
-    await b.close()  # type: ignore[attr-defined]
+    try:
+        yield b
+    finally:
+        try:
+            await b.flush_all()
+        finally:
+            await b.close()  # type: ignore[attr-defined]
 
 
 def _answer(text: str) -> AnswerResponse:
@@ -78,3 +83,43 @@ async def test_cache_respects_capacity(backend: CacheBackend) -> None:
         await cache.put(principal=p, query=f"q{i}", query_embedding=None, response=_answer(str(i)), **scope)
     stats = await backend.stats()
     assert stats["entries"] <= 3
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("backend", ["redis"], indirect=True)
+async def test_redis_capacity_and_expiry_across_scopes(backend: CacheBackend) -> None:
+    async def put(scope: str, tenant: str, query: str, *, ttl: int = 60) -> None:
+        await backend.put_entry(
+            scope_key=scope,
+            collection_key=f"{tenant}/docs",
+            normalized_query=query,
+            tenant_id=tenant,
+            payload={"query": query},
+            embedding=None,
+            ttl_s=ttl,
+            max_entries_per_tenant=2,
+            max_entries=3,
+        )
+
+    await put("alice", "tenant-a", "old")
+    await put("alice", "tenant-a", "keep")
+    await put("bob", "tenant-a", "new")
+    assert await backend.get_exact("alice", "old") is None
+    assert await backend.get_exact("alice", "keep") == {"query": "keep"}
+    assert await backend.get_exact("bob", "new") == {"query": "new"}
+
+    await put("carol", "tenant-b", "first")
+    await put("carol", "tenant-b", "second")
+    assert await backend.get_exact("alice", "keep") is None
+    assert (await backend.stats())["entries"] == 3
+
+    await put("carol", "tenant-b", "first", ttl=1)
+    await put("carol", "tenant-b", "second")
+    assert await backend.get_exact("carol", "first") == {"query": "first"}
+    async with asyncio.timeout(5):
+        while await backend.get_exact("carol", "first") is not None:
+            await asyncio.sleep(0.05)
+    assert await backend.get_exact("carol", "second") == {"query": "second"}
+    assert (await backend.stats())["entries"] == 2
+    assert await backend.invalidate_collection("tenant-b/docs") == 1
+    assert await backend.get_exact("bob", "new") == {"query": "new"}

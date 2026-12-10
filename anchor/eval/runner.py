@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -58,6 +59,7 @@ class EvalReport(BaseModel):
 
     eval_run_id: str = Field(default_factory=lambda: new_id("eval"))
     collection_id: str = "default"
+    metric_samples: dict[str, int] = Field(default_factory=dict)
     total_queries: int = 0
     estimation_method: str = "lexical_grounding_estimate"
     recall_at_20: float = 0.0
@@ -134,6 +136,11 @@ async def evaluate_engine(
         retrieved_docs = list(dict.fromkeys(r.chunk.document_id for r in search_res.results))
         rel_docs = set(item.relevant_doc_ids)
 
+        chunk_labels = bool(item.relevant_chunk_ids and not rel_docs)
+        if chunk_labels:
+            retrieved_docs = [r.chunk.chunk_id for r in search_res.results]
+            rel_docs = set(item.relevant_chunk_ids)
+
         if not item.unanswerable and rel_docs:
             r20 = recall_at_k(rel_docs, retrieved_docs, 20)
             p5 = precision_at_k(rel_docs, retrieved_docs, 5)
@@ -146,7 +153,7 @@ async def evaluate_engine(
         else:
             r20, p5, n10, rr = 1.0, 1.0, 1.0, 1.0
 
-        cited_docs = {c.document_id for c in ans_res.citations}
+        cited_docs = {c.chunk_id if chunk_labels else c.document_id for c in ans_res.citations}
         c_prec, c_rec = citation_precision_recall(rel_docs, cited_docs)
         if rel_docs:
             cit_precs.append(c_prec)
@@ -196,6 +203,7 @@ async def evaluate_engine(
 
         lane_buckets[ans_res.lane].append(
             {
+                "has_labels": float(bool(rel_docs) and not item.unanswerable),
                 "r20": r20,
                 "n10": n10,
                 "mrr": rr,
@@ -216,13 +224,13 @@ async def evaluate_engine(
         lats = [r["lat"] for r in rows]
         by_lane[lane_name] = LaneEvalMetrics(
             count=len(rows),
-            recall_at_20=_avg([r["r20"] for r in rows]),
-            ndcg_at_10=_avg([r["n10"] for r in rows]),
-            mrr=_avg([r["mrr"] for r in rows]),
+            recall_at_20=_avg([r["r20"] for r in rows if r["has_labels"]]),
+            ndcg_at_10=_avg([r["n10"] for r in rows if r["has_labels"]]),
+            mrr=_avg([r["mrr"] for r in rows if r["has_labels"]]),
             faithfulness=_avg([r["faith"] for r in rows]),
             answer_relevancy=_avg([r["rel"] for r in rows]),
-            citation_precision=_avg([r["c_prec"] for r in rows]),
-            citation_recall=_avg([r["c_rec"] for r in rows]),
+            citation_precision=_avg([r["c_prec"] for r in rows if r["has_labels"]]),
+            citation_recall=_avg([r["c_rec"] for r in rows if r["has_labels"]]),
             mean_llm_calls=_avg([r["llm_calls"] for r in rows]),
             p50_latency_ms=round(percentile(lats, 50), 3),
             p95_latency_ms=round(percentile(lats, 95), 3),
@@ -231,21 +239,27 @@ async def evaluate_engine(
     return EvalReport(
         collection_id=collection_id,
         total_queries=len(items),
-        recall_at_20=_avg(recalls) if recalls else 1.0,
-        precision_at_5=_avg(precisions) if precisions else 1.0,
-        ndcg_at_10=_avg(ndcgs) if ndcgs else 1.0,
-        mrr=_avg(mrrs) if mrrs else 1.0,
-        faithfulness=_avg(faiths) if faiths else 1.0,
-        answer_relevancy=_avg(relevancies) if relevancies else 1.0,
-        citation_precision=_avg(cit_precs) if cit_precs else 1.0,
-        citation_recall=_avg(cit_recs) if cit_recs else 1.0,
+        metric_samples={
+            "recall@20": len(recalls), "precision@5": len(precisions), "ndcg@10": len(ndcgs),
+            "mrr": len(mrrs), "faithfulness": len(faiths), "answer_relevancy": len(relevancies),
+            "citation_precision": len(cit_precs), "citation_recall": len(cit_recs),
+            "router_acc": len(router_matches), "abstention_acc": len(abstention_matches),
+        },
+        recall_at_20=_avg(recalls),
+        precision_at_5=_avg(precisions),
+        ndcg_at_10=_avg(ndcgs),
+        mrr=_avg(mrrs),
+        faithfulness=_avg(faiths),
+        answer_relevancy=_avg(relevancies),
+        citation_precision=_avg(cit_precs),
+        citation_recall=_avg(cit_recs),
         router_acc=(
-            round(sum(router_matches) / len(router_matches), 4) if router_matches else 1.0
+            round(sum(router_matches) / len(router_matches), 4) if router_matches else 0.0
         ),
         abstention_acc=(
             round(sum(abstention_matches) / len(abstention_matches), 4)
             if abstention_matches
-            else 1.0
+            else 0.0
         ),
         mean_llm_calls=round(sum(llm_calls_list) / len(llm_calls_list), 4),
         p50_latency_ms=round(percentile(latencies, 50), 3),
@@ -273,6 +287,12 @@ def check_ci_thresholds(report: EvalReport, fail_under: dict[str, float]) -> lis
     for metric_name, min_val in fail_under.items():
         if metric_name not in metric_map:
             failures.append(f"Unknown eval metric threshold: {metric_name}")
+            continue
+        if not math.isfinite(min_val) or not 0 <= min_val <= 1:
+            failures.append(f"Invalid threshold for {metric_name}")
+            continue
+        if report.metric_samples.get(metric_name, report.total_queries) == 0:
+            failures.append(f"No eligible samples for {metric_name}")
             continue
         actual = metric_map[metric_name]
         if actual < min_val:

@@ -11,6 +11,7 @@ from anchor.core.models import (
     CollectionInfo,
     DocumentInput,
     DocumentRecord,
+    DocumentRevision,
     IndexGeneration,
     JobRecord,
     Principal,
@@ -103,8 +104,11 @@ class Store(Protocol):
 
     async def create_generation(self, tenant_id: str, collection_id: str) -> IndexGeneration: ...
 
+    async def fail_generation(self, tenant_id: str, collection_id: str, generation_id: str) -> None: ...
+
     async def activate_generation(
-        self, tenant_id: str, collection_id: str, generation_id: str
+        self, tenant_id: str, collection_id: str, generation_id: str,
+        *, expected_collection: CollectionInfo | None = None,
     ) -> CollectionInfo: ...
 
     async def rollback_generation(
@@ -121,6 +125,8 @@ class Store(Protocol):
         chunks: list[ChunkRecord],
         *,
         generation_id: str | None = None,
+        expected_owner: str | None = None,
+        expected_revision: DocumentRevision | None = None,
     ) -> tuple[int, int]: ...
 
     async def get_existing_chunk_hashes(
@@ -148,14 +154,17 @@ class Store(Protocol):
         self, tenant_id: str, collection_id: str, *, keep_retired: int = 1
     ) -> int: ...
 
-    async def delete_document(self, tenant_id: str, collection_id: str, document_id: str) -> int: ...
+    async def delete_document(self, tenant_id: str, collection_id: str, document_id: str, *, expected_owner: str | None = None,
+        expected_revision: DocumentRevision | None = None,
+    ) -> int: ...
 
     async def delete_by_source(self, tenant_id: str, collection_id: str, source_uri: str) -> int: ...
 
     async def delete_by_owner(self, tenant_id: str, collection_id: str, owner_id: str) -> int: ...
 
     async def update_document_acl(
-        self, tenant_id: str, collection_id: str, document_id: str, acl: dict[str, Any]
+        self, tenant_id: str, collection_id: str, document_id: str, acl: dict[str, Any], *, expected_owner: str | None = None,
+        expected_revision: DocumentRevision | None = None,
     ) -> bool: ...
 
     async def reset_collection(self, tenant_id: str, collection_id: str) -> None: ...
@@ -194,6 +203,7 @@ class Store(Protocol):
         principal: Principal,
         *,
         require_acl: bool = True,
+        generation_id: str | None = None,
     ) -> list[ChunkRecord]: ...
 
     async def get_sibling_chunks(

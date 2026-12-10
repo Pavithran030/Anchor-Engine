@@ -51,6 +51,7 @@ class AgenticRunner:
         top_k: int = 6,
         metadata_filter: dict[str, Any] | None = None,
         require_acl: bool = True,
+        generation_id: str | None = None,
     ) -> tuple[list[ScoredChunk], AgenticTrace]:
         subqueries = self._decompose_query(query)[: self.max_steps]
         trace = AgenticTrace(subqueries=subqueries)
@@ -68,6 +69,7 @@ class AgenticRunner:
                 candidates_per_arm=candidates_per_arm,
                 top_k=top_k,
                 metadata_filter=metadata_filter,
+                generation_id=generation_id,
                 require_acl=require_acl,
             )
             trace.tool_calls.append({"step": step_idx, "tool": tool_name, "query": subq, "hits": len(hits)})

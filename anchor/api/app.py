@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.openapi.docs import get_swagger_ui_html
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from anchor import __version__
 from anchor.api.routes import admin_router, health_router, v1_router
 from anchor.core.config import PipelineConfig, load_anchor_env
+from anchor.core.errors import AuthorizationError, DocumentConflictError, GenerationNotFoundError
 from anchor.core.interfaces import LLMProvider
 from anchor.sdk.engine import AnchorEngine
 from anchor.security.auth import AuthManager
@@ -61,12 +67,49 @@ def create_app(
             "Standalone, drop-in hybrid RAG engine with adaptive CRAG control and "
             "ACL-in-query security."
         ),
+        docs_url=None,
+        redoc_url=None,
         lifespan=lifespan,
         max_body_size=body_limit,
     )
     application.state.engine = active_engine
 
-    application.add_middleware(SecurityHeadersMiddleware)
+    @application.exception_handler(GenerationNotFoundError)
+    @application.exception_handler(DocumentConflictError)
+    async def stale_write(request: Request, exc: GenerationNotFoundError | DocumentConflictError) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    @application.exception_handler(AuthorizationError)
+    async def ownership_error(request: Request, exc: AuthorizationError) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=403)
+
+    @application.get("/docs", include_in_schema=False)
+    async def docs() -> HTMLResponse:
+        page = get_swagger_ui_html(openapi_url="./openapi.json", title="Anchor API",
+                                   swagger_favicon_url="./favicon.ico")
+        scripts = re.findall(rb"<script>(.*?)</script>", bytes(page.body), re.DOTALL)
+        hashes = " ".join("'sha256-" + base64.b64encode(hashlib.sha256(s).digest()).decode() + "'"
+                          for s in scripts)
+        page.headers["Content-Security-Policy"] = (
+            f"default-src 'self'; script-src https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/ {hashes}; "
+            "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/; "
+            "img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"
+        )
+        return page
+
+    if cfg.security.rate_limit.enabled:
+        application.state.identity_limiter = TokenBucketLimiter(
+            rate_per_minute=cfg.security.rate_limit.requests_per_minute,
+            burst=cfg.security.rate_limit.burst,
+        )
+        application.add_middleware(
+            RateLimitMiddleware,
+            limiter=TokenBucketLimiter(
+                rate_per_minute=cfg.security.rate_limit.requests_per_minute * 10,
+                burst=cfg.security.rate_limit.burst * 10,
+            ),
+        )
+
     application.add_middleware(
         CORSMiddleware,
         allow_origins=list(cfg.security.cors_origins),
@@ -82,14 +125,7 @@ def create_app(
             "X-Roles",
         ],
     )
-    if cfg.security.rate_limit.enabled:
-        application.add_middleware(
-            RateLimitMiddleware,
-            limiter=TokenBucketLimiter(
-                rate_per_minute=cfg.security.rate_limit.requests_per_minute,
-                burst=cfg.security.rate_limit.burst,
-            ),
-        )
+    application.add_middleware(SecurityHeadersMiddleware)
 
     application.include_router(health_router)
     application.include_router(v1_router)

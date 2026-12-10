@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
+import yaml
 from pydantic import BaseModel, Field
 
-from anchor.core.config import PipelineConfig, dump_pipeline_config_yaml
+from anchor.core.config import PipelineConfig
 from anchor.core.models import DocumentInput, Principal
 from anchor.eval.runner import EvalItem, evaluate_engine
+from anchor.ingest.parsers import ParsedDocument
 from anchor.sdk.engine import AnchorEngine
 
 
@@ -79,11 +81,19 @@ async def _calibrate_confidence_threshold(
             continue
         top = res.results[0]
         score = top.calibrated_score or 0.0
-        if item.unanswerable or top.chunk.document_id not in set(item.relevant_doc_ids):
+        relevant = (
+            top.chunk.document_id in item.relevant_doc_ids if item.relevant_doc_ids
+            else top.chunk.chunk_id in item.relevant_chunk_ids
+        )
+        if not item.unanswerable and not (item.relevant_doc_ids or item.relevant_chunk_ids):
+            continue
+        if item.unanswerable or not relevant:
             neg_scores.append(score)
         else:
             pos_scores.append(score)
 
+    if not pos_scores and not neg_scores:
+        return engine.config.resolved_confidence_threshold()
     best_tau = 0.60
     best_acc = -1.0
     for candidate_tau in [0.25, 0.35, 0.45, 0.55, 0.60, 0.70, 0.80]:
@@ -105,6 +115,7 @@ async def run_autotune(
     collection_id: str = "default",
     tenant_id: str = "default",
     max_trials: int = 6,
+    parsed_documents: dict[str, ParsedDocument] | None = None,
 ) -> AutoTuneReport:
     """Run staged AutoTune v1 search and emit Pareto-optimal YAML recommendation."""
     search_grid: list[dict[str, Any]] = [
@@ -122,6 +133,7 @@ async def run_autotune(
     for idx, params in enumerate(search_grid, start=1):
         trial_cfg = base_config.model_copy(deep=True)
         trial_cfg.store.backend = "memory"
+        trial_cfg.cache.backend = "memory"
         trial_cfg.cache.semantic.enabled = False
         trial_cfg.ingestion.chunker.size = params["chunk_size"]
         trial_cfg.ingestion.chunker.overlap = params["chunk_overlap"]
@@ -136,9 +148,14 @@ async def run_autotune(
                 d_copy = doc.model_copy(
                     update={"tenant_id": tenant_id, "collection_id": collection_id}
                 )
-                await engine.ingest(d_copy)
+                extracted = parsed_documents.get(doc.document_id) if parsed_documents and doc.document_id else None
+                if extracted is None:
+                    await engine.ingest(d_copy)
+                else:
+                    await engine.ingestion.ingest_document(d_copy, parsed_document=extracted)
 
             tau = await _calibrate_confidence_threshold(engine, eval_items, collection_id, tenant_id)
+            trial_cfg.retrieval.confidence_threshold = tau
             report = await evaluate_engine(
                 engine=engine, items=eval_items, collection_id=collection_id, tenant_id=tenant_id
             )
@@ -174,19 +191,18 @@ async def run_autotune(
         key=lambda c: (c.quality_score, -c.mean_llm_calls, -c.p95_latency_ms),
     )
 
-    rec_cfg = base_config.model_copy(deep=True)
-    rec_cfg.collection = collection_id
-    rec_cfg.ingestion.chunker.size = best.chunk_size
-    rec_cfg.ingestion.chunker.overlap = best.chunk_overlap
-    rec_cfg.retrieval.fusion.dense_weight = best.dense_weight
-    rec_cfg.retrieval.fusion.sparse_weight = best.sparse_weight
-    rec_cfg.retrieval.lanes.simple.top_k = best.simple_top_k
-    rec_cfg.retrieval.confidence_threshold = best.calibrated_tau
-
     return AutoTuneReport(
         best_candidate=best,
         pareto_front=pareto,
         all_trials=all_trials,
-        recommended_yaml=dump_pipeline_config_yaml(rec_cfg),
+        recommended_yaml=yaml.safe_dump({
+            "collection": collection_id,
+            "ingestion": {"chunker": {"size": best.chunk_size, "overlap": best.chunk_overlap}},
+            "retrieval": {
+                "fusion": {"dense_weight": best.dense_weight, "sparse_weight": best.sparse_weight},
+                "lanes": {"simple": {"top_k": best.simple_top_k}},
+                "confidence_threshold": best.calibrated_tau,
+            },
+        }, sort_keys=False),
         failure_examples=trial_failures.get(best.trial_id, []),
     )

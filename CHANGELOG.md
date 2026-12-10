@@ -4,6 +4,17 @@
 
 Fixes from a full parallel code review of 0.1.0.
 
+### Package audit fixes
+
+- Enforced tenant and operator provider policies across ingestion, retrieval, and generation. AutoTune exports only tuning settings.
+- Added conditional document writes, preserved ACL changes across rollback, and protected active data during rebuilds and purges.
+- Applied privacy gates to headings and display names, and removed erased records from registered push sources and structured audit metadata.
+- Isolated cache entries, made Redis quotas and expiry apply per entry, and added durable Qdrant recovery for interrupted writes and deletes.
+- Scoped source IDs, made incomplete syncs preserve existing records, and added recoverable job leases with durable attempt history.
+- Aligned JSON and streaming fallback and verification behavior, bounded provider attempts, and made evaluation gates report missing data.
+- Kept console data scoped to the current credentials and restricted global metrics to operators.
+- Tightened configuration validation and raised the MCP dependency floor to 2.3.0. Older registered source records without source provenance should be migrated through a fresh collection. See the README for the upgrade steps.
+
 - **API:** inline `POST /v1/documents` calls without `document_id`/`source_uri` no longer share one document id (they silently overwrote each other); whitespace-only content is rejected; nested `metadata_filter` values return 422 instead of 500.
 - **Generation:** empty LLM answers (safety blocks, exhausted token budget) are treated as provider failures, never as verified answers, and are never cached. OpenAI/Azure streams with empty `choices` chunks no longer abort; Ollama mid-stream errors are surfaced; Anthropic temperature is clamped to its 0–1 range.
 - **CRAG loop:** `grading: always` now always grades; `max_rewrites` is honoured for every lane; agentic decomposition splits multi-part questions.

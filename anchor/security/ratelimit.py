@@ -1,9 +1,9 @@
-"""Lightweight in-process token-bucket rate limiting middleware (per credential or client IP)."""
+"""Lightweight in-process token bucket and pre-authentication IP limit."""
 
 from __future__ import annotations
 
-import hashlib
 import json
+import math
 import time
 from collections import OrderedDict
 
@@ -40,27 +40,19 @@ class TokenBucketLimiter:
 
 
 class RateLimitMiddleware:
-    """Pure-ASGI middleware limiting ``/v1/*`` requests per API credential (or client IP)."""
+    """Bound request volume before authentication by the connected client's IP."""
 
     def __init__(self, app: ASGIApp, *, limiter: TokenBucketLimiter, path_prefix: str = "/v1/") -> None:
         self.app = app
         self.limiter = limiter
         self.path_prefix = path_prefix
 
-    @staticmethod
-    def _client_key(scope: Scope) -> str:
-        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
-        credential = headers.get("x-api-key") or headers.get("authorization") or headers.get("x-admin-key")
-        if credential:
-            return "cred:" + hashlib.sha256(credential.encode("utf-8")).hexdigest()[:24]
-        client = scope.get("client")
-        return "ip:" + (client[0] if client else "unknown")
-
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or not str(scope.get("path", "")).startswith(self.path_prefix):
             await self.app(scope, receive, send)
             return
-        allowed, retry_after = self.limiter.allow(self._client_key(scope))
+        client = scope.get("client")
+        allowed, retry_after = self.limiter.allow("ip:" + (client[0] if client else "unknown"))
         if allowed:
             await self.app(scope, receive, send)
             return
@@ -71,7 +63,7 @@ class RateLimitMiddleware:
                 "status": 429,
                 "headers": [
                     (b"content-type", b"application/json"),
-                    (b"retry-after", str(max(1, int(retry_after + 0.999))).encode("ascii")),
+                    (b"retry-after", str(max(1, math.ceil(retry_after))).encode("ascii")),
                     (b"content-length", str(len(body)).encode("ascii")),
                 ],
             }

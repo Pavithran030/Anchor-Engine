@@ -85,6 +85,7 @@ class HybridRetriever:
         top_k: int = 5,
         metadata_filter: dict[str, Any] | None = None,
         require_acl: bool = True,
+        generation_id: str | None = None,
         query_embedding: list[float] | None = None,
     ) -> list[ScoredChunk]:
         q_vec = query_embedding or await self.embedder.embed_query(query)
@@ -96,6 +97,7 @@ class HybridRetriever:
             principal=principal,
             top_k=candidates_per_arm,
             metadata_filter=metadata_filter,
+            generation_id=generation_id,
             require_acl=require_acl,
         )
         dense_task = self.store.search_dense(
@@ -105,6 +107,7 @@ class HybridRetriever:
             principal=principal,
             top_k=candidates_per_arm,
             metadata_filter=metadata_filter,
+            generation_id=generation_id,
             require_acl=require_acl,
         )
         sparse_hits, dense_hits = await asyncio.gather(sparse_task, dense_task)

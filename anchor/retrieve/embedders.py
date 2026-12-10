@@ -69,6 +69,14 @@ class HashDenseEmbedder:
         return self._encode_one(query)
 
 
+def _validate_vectors(vectors: list[Any], count: int, dimension: int, provider: str) -> None:
+    if len(vectors) != count:
+        raise ProviderError("Unexpected embedding count", provider_name=provider)
+    for vector in vectors:
+        if len(vector) != dimension or not np.isfinite(vector).all():
+            raise ProviderError("Unexpected embedding dimension or non-finite value", provider_name=provider)
+
+
 class OpenAICompatibleEmbedder:
     """Async embedder for OpenAI, vLLM, TEI, or any OpenAI-compatible /v1/embeddings endpoint."""
 
@@ -111,7 +119,7 @@ class OpenAICompatibleEmbedder:
                 resp = await client.post(
                     f"{self.base_url}/embeddings",
                     headers=headers,
-                    json={"model": self._model_name, "input": batch},
+                    json={"model": self._model_name, "input": batch, "dimensions": self.dimension},
                 )
                 if resp.status_code >= 400:
                     raise ProviderError(
@@ -122,6 +130,7 @@ class OpenAICompatibleEmbedder:
                     )
                 data = resp.json()["data"]
                 data.sort(key=lambda item: item.get("index", 0))
+                _validate_vectors([item["embedding"] for item in data], len(batch), self.dimension, self.model_name)
                 for item in data:
                     vec = item["embedding"]
                     norm = math.sqrt(sum(x * x for x in vec)) or 1.0
@@ -173,6 +182,7 @@ class OllamaEmbedder:
                     retryable=resp.status_code >= 500,
                 )
             embeddings = resp.json().get("embeddings", [])
+            _validate_vectors(embeddings, len(texts), self.dimension, self.model_name)
             return [
                 (np.asarray(v, dtype=np.float32) / max(float(np.linalg.norm(v)), 1e-9)).tolist()
                 for v in embeddings
@@ -293,6 +303,7 @@ class GeminiEmbedder:
                         f"Gemini returned {len(embeddings)} embeddings for {len(batch)} inputs",
                         provider_name="gemini",
                     )
+                _validate_vectors([item.get("values", []) for item in embeddings], len(batch), self.dimension, self.model_name)
                 for item in embeddings:
                     vec = np.asarray(item.get("values", []), dtype=np.float32)
                     norm = max(float(np.linalg.norm(vec)), 1e-9)

@@ -10,7 +10,7 @@ from anchor.core.models import ChunkRecord, Citation
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 _CITATION_REF_RE = re.compile(r"\[Document\s+(\d+)\]")
-_CONTENT_WORD_RE = re.compile(r"[a-z0-9_]{3,}")
+_CONTENT_WORD_RE = re.compile(r"[^\W_]+")
 _STOPWORDS = {
     "the",
     "and",
@@ -53,13 +53,14 @@ class ClaimCitationVerifier:
 
     @staticmethod
     def _content_terms(text: str) -> set[str]:
-        return {t for t in _CONTENT_WORD_RE.findall(text.lower()) if t not in _STOPWORDS}
+        return {t for t in _CONTENT_WORD_RE.findall(text.lower()) if (len(t) >= 3 or not t.isascii() or t.isdigit()) and t not in _STOPWORDS}
 
     def verify(
         self,
         answer: str,
         chunks: list[ChunkRecord],
         citations: list[Citation],
+        *, evidence: dict[str, str] | None = None,
     ) -> VerificationResult:
         if not answer.strip():
             # An empty generation (safety block, token budget exhausted) is never "verified".
@@ -72,7 +73,8 @@ class ClaimCitationVerifier:
         chunk_by_id = {c.chunk_id: c for c in chunks}
         for cit in citations:
             chunk = chunk_by_id.get(cit.chunk_id)
-            ref_texts[cit.ref_id] = (chunk.searchable_text if chunk else cit.excerpt).lower()
+            text = evidence.get(cit.ref_id, "") if evidence is not None else (chunk.searchable_text if chunk else cit.excerpt)
+            ref_texts[cit.ref_id] = text.lower()
 
         all_context_terms = self._content_terms(" ".join(ref_texts.values()))
         warnings: list[str] = []
@@ -88,7 +90,7 @@ class ClaimCitationVerifier:
                 continue
             refs = [f"Document {num}" for num in _CITATION_REF_RE.findall(sent)]
             sent_terms = self._content_terms(_CITATION_REF_RE.sub("", sent))
-            if len(sent_terms) < 2:
+            if not sent_terms:
                 continue
 
             if not refs and citations:
@@ -107,7 +109,7 @@ class ClaimCitationVerifier:
                 warnings.append(f"Low grounding overlap ({overlap:.2f}) for claim: {sent[:80]}")
 
         verified = len(warnings) == 0
-        if not verified and self.config.mode == "strict" and self.config.on_unsupported == "abstain":
+        if not verified and self.config.mode == "strict" and self.config.on_unsupported in {"abstain", "regenerate"}:
             return VerificationResult(
                 verified=False,
                 warnings=warnings,

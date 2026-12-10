@@ -151,6 +151,7 @@ class AsyncAnchorClient:
             "POST",
             f"/v1/collections/{collection_id}/rollback",
             json_body={"target_generation_id": target_generation_id},
+            admin=True,
         )
 
 

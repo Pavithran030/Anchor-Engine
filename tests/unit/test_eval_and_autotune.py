@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from anchor.core.config import PipelineConfig
-from anchor.core.models import ACL, ChunkRecord, DocumentInput
+from anchor.core.models import ACL, ChunkRecord, DocumentInput, Principal
 from anchor.eval.autotune import run_autotune
 from anchor.eval.metrics import (
     ndcg_at_k,
@@ -17,6 +17,7 @@ from anchor.eval.metrics import (
 )
 from anchor.eval.runner import EvalItem, check_ci_thresholds, evaluate_engine, load_eval_dataset
 from anchor.eval.synthetic import estimate_synthetic_cost, generate_synthetic_eval_items
+from anchor.ingest.parsers import ParsedDocument, ParsedSegment
 from anchor.sdk.engine import AnchorEngine
 
 
@@ -120,3 +121,51 @@ async def test_eval_runner_synthetic_gen_and_autotune(tmp_path: Path) -> None:
         assert 0.0 <= tune_report.best_candidate.calibrated_tau <= 1.0
     finally:
         await engine.close()
+
+
+@pytest.mark.unit
+async def test_autotune_api_rechunks_indexed_text_without_reparsing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from anchor.api.routes import trigger_autotune
+    from anchor.api.schemas import AutoTuneRequest
+
+    cfg = PipelineConfig()
+    cfg.store.backend = "memory"
+    cfg.security.allowed_provider_policies = ["local"]
+    cfg.ingestion.chunker.parent_child = False
+    cfg.ingestion.chunker.size = 40
+    cfg.ingestion.chunker.overlap = 10
+    long_text = "".join(chr(65 + i % 26) + str(i).zfill(3) for i in range(30))
+    inputs = [
+        ("report.pdf", "application/pdf", ParsedSegment("Photon detection method.", page=2, section_path="Methods")),
+        ("workbook.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+         ParsedSegment("| Code | Value |\n| --- | --- |\n| H | 19 |", page=3, section_path="Measurements", is_table=True)),
+        ("notes.md", "text/markdown", ParsedSegment(long_text, section_path="Notes")),
+    ]
+
+    async def inspect_trials(**kwargs):
+        corpus = kwargs["parsed_documents"]
+        for name, mime, expected in inputs:
+            assert corpus[name].mime_type == mime
+            [actual] = corpus[name].segments
+            assert (actual.text, actual.page, actual.section_path, actual.is_table) == (
+                expected.text, expected.page, expected.section_path, expected.is_table,
+            )
+        return await run_autotune(**kwargs)
+
+    monkeypatch.setattr("anchor.api.routes.run_autotune", inspect_trials)
+    async with AnchorEngine(config=cfg, providers=[]) as engine:
+        for name, mime, segment in inputs:
+            await engine.ingestion.ingest_document(
+                DocumentInput(document_id=name, source_uri=name, display_name=name, collection_id="kb",
+                              acl=ACL(visibility="public")),
+                parsed_document=ParsedDocument([segment], mime_type=mime),
+            )
+        report = await trigger_autotune(
+            AutoTuneRequest(collection_id="kb", max_trials=2, items=[
+                {"question": "What is the photon detection method?", "relevant_doc_ids": ["report.pdf"]},
+            ]), engine, Principal(tenant_id="default", user_id="operator", is_admin=True),
+        )
+    assert len(report["all_trials"]) == 2
+    assert all(trial["recall_at_20"] == 1 for trial in report["all_trials"])

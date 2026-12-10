@@ -184,7 +184,7 @@ def test_collection_settings_rollback_and_metrics_require_admin(tmp_path: Path) 
         assert client.patch("/v1/collections/c1", headers=ALICE, json={}).status_code == 403
         assert client.post("/v1/collections/c1/rollback", headers=ALICE, json={}).status_code == 403
         assert client.get("/v1/metrics", headers=ALICE).status_code == 403
-        assert client.get("/v1/metrics", headers=BOSS).status_code == 200
+        assert client.get("/v1/metrics", headers=BOSS).status_code == 403
         # Admin key alone acts as tenant admin for operator tooling
         assert client.get("/v1/metrics", headers={"X-Admin-Key": ADMIN_KEY}).status_code == 200
 
@@ -293,6 +293,35 @@ def test_rate_limiter_returns_429(tmp_path: Path) -> None:
         assert 429 in codes[3:]
         # Other credentials have their own bucket
         assert client.get("/v1/collections", headers=BOB).status_code == 200
+
+
+@pytest.mark.security
+def test_rate_limiter_charges_the_authorized_identity(tmp_path: Path) -> None:
+    origin = "https://console.example"
+    with _api(
+        tmp_path, security__rate_limit__burst=1, security__rate_limit__requests_per_minute=1,
+        security__cors_origins=[origin],
+    ) as client:
+        operator = {"X-Admin-Key": ADMIN_KEY}
+        for key in ("invalid-1", "invalid-2"):
+            assert client.get("/v1/collections", headers={**operator, "X-API-Key": key}).status_code == 401
+        assert client.get("/v1/metrics", headers=operator).status_code == 200
+        limited = client.get("/v1/admin/traces", headers={**operator, "Origin": origin})
+        assert limited.status_code == 429
+        assert int(limited.headers["Retry-After"]) > 0
+        assert limited.headers["access-control-allow-origin"] == origin
+        assert limited.headers["x-content-type-options"] == "nosniff"
+
+        assert client.get("/v1/collections", headers=ALICE).status_code == 200
+        assert client.get("/v1/collections", headers={**ALICE, "X-Tenant-Id": "another"}).status_code == 429
+        assert client.get("/v1/collections", headers=BOB).status_code == 200
+
+        for key in ("invalid-3", "invalid-4", "invalid-5"):
+            assert client.get("/v1/collections", headers={"X-API-Key": key}).status_code == 401
+        blocked = client.get("/v1/collections", headers={**BOSS, "Origin": origin})
+        assert blocked.status_code == 429
+        assert blocked.headers["access-control-allow-origin"] == origin
+        assert blocked.headers["x-content-type-options"] == "nosniff"
 
 
 def test_token_bucket_refills() -> None:
@@ -530,3 +559,32 @@ async def test_source_sync_job_claims_its_own_job(tmp_path: Path) -> None:
         assert summary["documents_synced"] == 1
         untouched = await engine.jobs.get(other.job_id)
         assert untouched is not None and untouched.status == "pending"
+
+
+@pytest.mark.security
+async def test_stale_source_job_rejects_deleted_or_recreated_registration(tmp_path: Path) -> None:
+    from anchor.sdk.engine import _JobFailed
+
+    cfg = _memory_cfg()
+    cfg.store.data_dir = str(tmp_path)
+    async with AnchorEngine(config=cfg, providers=[]) as engine:
+        original = await engine.register_source(
+            tenant_id="tenant", collection_id="kb", source_id="shared", source_type="push",
+            config={"documents": [{"display_name": "old.txt", "content": "Older source content."}]},
+        )
+        assert await engine.delete_source("tenant", "shared")
+        with pytest.raises(_JobFailed, match="Source registration no longer matches") as failure:
+            await engine.run_source_sync_job(tenant_id="tenant", source=original)
+        assert await engine.store.list_documents("tenant", "kb") == []
+
+        replacement = await engine.register_source(
+            tenant_id="tenant", collection_id="kb", source_id="shared", source_type="push",
+            config={"documents": [{"display_name": "new.txt", "content": "Replacement source content."}]},
+        )
+        assert replacement["registration_id"] != original["registration_id"]
+        with pytest.raises(_JobFailed, match="Source registration no longer matches"):
+            await engine.run_source_sync_job(tenant_id="tenant", source=replacement, retry=failure.value.job)
+        assert await engine.store.list_documents("tenant", "kb") == []
+        job, result = await engine.run_source_sync_job(tenant_id="tenant", source=replacement)
+        assert job.status == "completed" and result["documents_synced"] == 1
+        assert [doc.display_name for doc in await engine.store.list_documents("tenant", "kb")] == ["new.txt"]

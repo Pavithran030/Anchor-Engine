@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -37,7 +37,7 @@ class _HistogramBucket:
     total: float = 0.0
     min_val: float = float("inf")
     max_val: float = float("-inf")
-    values: list[float] = field(default_factory=list)
+    values: deque[float] = field(default_factory=lambda: deque(maxlen=2000))
 
 
 class MetricsRegistry:
@@ -84,8 +84,7 @@ class MetricsRegistry:
             bucket.total += value
             bucket.min_val = min(bucket.min_val, value)
             bucket.max_val = max(bucket.max_val, value)
-            if len(bucket.values) < 2000:
-                bucket.values.append(value)
+            bucket.values.append(value)
 
     def render_prometheus(self) -> str:
         """Render all counters, gauges, and histograms in Prometheus text format."""

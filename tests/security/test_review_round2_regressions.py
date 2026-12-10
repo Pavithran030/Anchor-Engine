@@ -166,3 +166,175 @@ async def test_streaming_regenerates_unsupported_answers_like_run() -> None:
     done = next(d for ev, d in events if ev == "done")
     assert "Unicorns" not in done["answer"]
     assert done["verified"] is True
+
+
+@pytest.mark.unit
+def test_remote_embedder_defaults_follow_selected_provider() -> None:
+    config = PipelineConfig.model_validate({"retrieval": {"embedder": {"provider": "gemini"}}})
+    assert config.retrieval.embedder.model == "text-embedding-004"
+    assert config.retrieval.embedder.dimension == 768
+    config = PipelineConfig.model_validate({"retrieval": {"embedder": {"provider": "openai_compatible"}}})
+    assert config.retrieval.embedder.model == "text-embedding-3-small"
+    assert config.retrieval.embedder.dimension == 1536
+
+
+@pytest.mark.unit
+def test_embedded_store_refuses_future_schema_without_writing(tmp_path: Path) -> None:
+    import sqlite3
+
+    from anchor.store.embedded import EmbeddedStore
+
+    db = tmp_path / "future.db"
+    conn = sqlite3.connect(db)
+    conn.execute("PRAGMA user_version = 999")
+    before = conn.execute("SELECT name, sql FROM sqlite_schema ORDER BY name").fetchall()
+    with pytest.raises(RuntimeError, match="exceeds supported version"):
+        EmbeddedStore._migrate(conn)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 999
+    assert conn.execute("SELECT name, sql FROM sqlite_schema ORDER BY name").fetchall() == before
+    conn.close()
+
+
+@pytest.mark.unit
+async def test_source_sync_namespaces_documents_and_removes_disappeared_rows() -> None:
+    from anchor.sdk.engine import AnchorEngine
+
+    cfg = PipelineConfig()
+    cfg.store.backend = "memory"
+    async with AnchorEngine(config=cfg, providers=[]) as engine:
+        first = {"documents": [{"document_id": "same", "source_uri": "file.md",
+                                  "display_name": "File", "content": "first source has substantial content"}]}
+        second = {"documents": [{"document_id": "same", "source_uri": "file.md",
+                                   "display_name": "File", "content": "second source has different substantial content"}]}
+        await engine.sync_source(source_type="push", connector_config=first,
+                                 tenant_id="tenant", collection_id="docs", source_id="source-a")
+        await engine.sync_source(source_type="push", connector_config=second,
+                                 tenant_id="tenant", collection_id="docs", source_id="source-b")
+        docs = await engine.store.list_documents("tenant", "docs")
+        assert len(docs) == 2 and len({d.document_id for d in docs}) == 2
+        first["documents"] = []
+        await engine.sync_source(source_type="push", connector_config=first,
+                                 tenant_id="tenant", collection_id="docs", source_id="source-a")
+        remaining = await engine.store.list_documents("tenant", "docs")
+        assert len(remaining) == 1
+        assert remaining[0].metadata["registered_source_id"] == "source-b"
+
+
+@pytest.mark.unit
+async def test_source_sync_preserves_documents_when_enumeration_skips_files(tmp_path: Path) -> None:
+    from anchor.sdk.engine import AnchorEngine
+
+    cfg = PipelineConfig()
+    cfg.store.backend = "memory"
+    cfg.store.data_dir = str(tmp_path / "state")
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "large.txt").write_text("original file with enough text to index", encoding="utf-8")
+    (source / "removed.txt").write_text("another original file to index", encoding="utf-8")
+    sync = dict(source_type="filesystem", tenant_id="tenant", collection_id="docs", source_id="files")
+    async with AnchorEngine(config=cfg, providers=[]) as engine:
+        await engine.sync_source(**sync, connector_config={"root_dir": str(source)})
+        (source / "removed.txt").unlink()
+        await engine.sync_source(**sync, connector_config={"root_dir": str(source), "max_file_bytes": 1})
+        retained = await engine.store.list_documents("tenant", "docs")
+        assert {doc.display_name for doc in retained} == {"large.txt", "removed.txt"}
+
+        await engine.sync_source(**sync, connector_config={"root_dir": str(source)})
+        remaining = await engine.store.list_documents("tenant", "docs")
+        assert [doc.display_name for doc in remaining] == ["large.txt"]
+
+
+@pytest.mark.unit
+async def test_failed_source_sync_invalidates_cache_after_partial_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from anchor.core.errors import IngestionError
+    from anchor.sdk.engine import AnchorEngine
+
+    cfg = PipelineConfig()
+    cfg.store.backend = "memory"
+    cfg.store.data_dir = str(tmp_path)
+    async with AnchorEngine(config=cfg, providers=[]) as engine:
+        invalidate = AsyncMock()
+        monkeypatch.setattr(engine.cache, "invalidate_collection", invalidate)
+        with pytest.raises(IngestionError, match="No indexable text"):
+            await engine.sync_source(
+                source_type="push", tenant_id="tenant", collection_id="docs", source_id="push",
+                connector_config={"documents": [
+                    {"source_uri": "good.txt", "display_name": "good.txt", "content": "One usable item."},
+                    {"source_uri": "empty.txt", "display_name": "empty.txt", "content": ""},
+                ]},
+            )
+        invalidate.assert_awaited_once_with("tenant", "docs")
+        assert len(await engine.store.list_documents("tenant", "docs")) == 1
+
+
+@pytest.mark.integration
+def test_docs_csp_allows_the_initializer_and_has_a_script_hash() -> None:
+    from fastapi.testclient import TestClient
+
+    from anchor.api.app import create_app
+
+    cfg = PipelineConfig()
+    cfg.store.backend = "memory"
+    app = create_app(config=cfg, auth_manager=AuthManager(api_keys_raw="reader:tenant:reader:reader"), serve_console=False)
+    with TestClient(app) as client:
+        response = client.get("/docs")
+    assert response.status_code == 200
+    policy = response.headers["content-security-policy"]
+    assert "sha256-" in policy and "swagger-ui-dist@5" in policy
+    assert "script-src 'self'" not in policy
+    assert "script-src https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/" in policy
+
+
+@pytest.mark.unit
+async def test_purge_waits_for_query_pinned_before_generation_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from anchor.core.models import Principal
+    from anchor.sdk.engine import AnchorEngine
+
+    cfg = PipelineConfig()
+    cfg.store.backend = "memory"
+    cfg.store.data_dir = str(tmp_path)
+    cfg.store.keep_retired_generations = 0
+    async with AnchorEngine(config=cfg, providers=[]) as engine:
+        indexed = await engine.ingest_text("Only the old generation contains the original atlas.", visibility="public")
+        ready = asyncio.Event()
+        resume = asyncio.Event()
+        retrieve = engine.retriever.retrieve_and_rerank
+
+        async def pause_retrieval(**kwargs):
+            ready.set()
+            await resume.wait()
+            return await retrieve(**kwargs)
+
+        monkeypatch.setattr(engine.retriever, "retrieve_and_rerank", pause_retrieval)
+        reader = asyncio.create_task(engine.search("What contains the original atlas?", principal=Principal(user_id="reader")))
+        try:
+            async with asyncio.timeout(5):
+                await ready.wait()
+                replacement = await engine.store.create_generation("default", "default")
+                await engine.store.activate_generation("default", "default", replacement.generation_id)
+                purge = asyncio.create_task(engine.purge_generations("default", "default", keep_retired=0))
+                try:
+                    await asyncio.sleep(0)
+                    assert not purge.done()
+                    resume.set()
+                    response = await reader
+                    assert response.index_generation == indexed.generation_id
+                    assert response.results
+                    assert all(result.chunk.generation_id == indexed.generation_id for result in response.results)
+                    assert await purge == 1
+                finally:
+                    if not purge.done():
+                        purge.cancel()
+                        await asyncio.gather(purge, return_exceptions=True)
+        finally:
+            if not reader.done():
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)

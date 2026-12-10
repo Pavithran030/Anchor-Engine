@@ -9,6 +9,7 @@ import sqlite3
 from collections import deque
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from anchor.core.models import AuditEvent
 
@@ -17,6 +18,14 @@ def pseudonymize_user_id(tenant_id: str, user_id: str) -> str:
     """Stable, non-reversible pseudonym used when a data subject's identity must be erased."""
     digest = hashlib.sha256(f"{tenant_id}|{user_id}".encode()).hexdigest()[:16]
     return f"erased:{digest}"
+
+
+def _scrub_metadata(value: Any, user_id: str, alias: str) -> Any:
+    if isinstance(value, dict):
+        return {k: _scrub_metadata(v, user_id, alias) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrub_metadata(v, user_id, alias) for v in value]
+    return alias if value == user_id else value
 
 
 class InMemoryAuditLogger:
@@ -29,8 +38,13 @@ class InMemoryAuditLogger:
         alias = pseudonymize_user_id(tenant_id, user_id)
         count = 0
         for event in self._events:
-            if event.tenant_id == tenant_id and event.user_id == user_id:
-                event.user_id = alias
+            if event.tenant_id != tenant_id:
+                continue
+            scrubbed = _scrub_metadata(event.metadata, user_id, alias)
+            if event.user_id == user_id or scrubbed != event.metadata:
+                event.metadata = scrubbed
+                if event.user_id == user_id:
+                    event.user_id = alias
                 count += 1
         return count
 
@@ -140,12 +154,18 @@ class SQLiteAuditLogger:
         alias = pseudonymize_user_id(tenant_id, user_id)
 
         def _u() -> int:
-            cur = conn.execute(
-                "UPDATE audit_logs SET user_id = ? WHERE tenant_id = ? AND user_id = ?",
-                (alias, tenant_id, user_id),
-            )
-            conn.commit()
-            return int(cur.rowcount)
+            count = 0
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                for row in conn.execute("SELECT event_id,user_id,metadata_json FROM audit_logs WHERE tenant_id=?", (tenant_id,)):
+                    meta = json.loads(row["metadata_json"])
+                    scrubbed = _scrub_metadata(meta, user_id, alias)
+                    if row["user_id"] == user_id or meta != scrubbed:
+                        actor = alias if row["user_id"] == user_id else row["user_id"]
+                        conn.execute("UPDATE audit_logs SET user_id=?, metadata_json=? WHERE event_id=?",
+                                     (actor, json.dumps(scrubbed), row["event_id"]))
+                        count += 1
+            return count
 
         async with self._lock:
             return await asyncio.to_thread(_u)

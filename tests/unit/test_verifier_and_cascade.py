@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from anchor.core.config import GenerationConfig, VerifyConfig
@@ -68,6 +70,53 @@ async def test_provider_cascade_enforces_data_policy_and_extractive_fallback() -
     assert res.extractive_fallback is True
     assert "Secrets must stay inside environment variables." in res.text
     assert "[Document 1]" in res.text
+
+
+@pytest.mark.unit
+async def test_stream_and_json_retry_before_output_and_honor_disabled_fallback() -> None:
+    def unavailable(*args: object, **kwargs: object) -> str:
+        raise ProviderError("Unreachable", retryable=True)
+
+    provider = StaticTestProvider(handler=unavailable)
+    config = GenerationConfig(max_retries=1, extractive_fallback=False)
+    citation = Citation(ref_id="Document 1", chunk_id="c1", document_id="d1",
+                        display_name="Record", excerpt="This excerpt must not be used as a fallback.")
+    plain = await ProviderCascade(providers=[provider], config=config).generate_with_fallback(
+        messages=[], citations=[citation],
+    )
+    cascade = ProviderCascade(providers=[provider], config=config)
+    events = [event async for event in cascade.stream_with_fallback(messages=[], citations=[citation])]
+    stream = events[-1][1]
+    assert stream is not None
+    assert stream.text == plain.text
+    assert stream.provider_used == plain.provider_used == "none"
+    assert stream.llm_calls == plain.llm_calls == 2
+    assert not stream.extractive_fallback and not plain.extractive_fallback
+    assert citation.excerpt not in "".join(token for token, _ in events)
+
+
+@pytest.mark.unit
+async def test_stream_enforces_one_deadline_across_tokens_and_closes_provider() -> None:
+    closed = False
+
+    class SlowProvider(StaticTestProvider):
+        async def stream(self, *args, **kwargs):
+            nonlocal closed
+            try:
+                for _ in range(20):
+                    await asyncio.sleep(0.015)
+                    yield "x"
+            finally:
+                closed = True
+
+    config = GenerationConfig(timeout_s=0.05, total_budget_s=0.5, extractive_fallback=False)
+    cascade = ProviderCascade(providers=[SlowProvider()], config=config)
+    async with asyncio.timeout(1):
+        events = [event async for event in cascade.stream_with_fallback(messages=[])]
+    final = events[-1][1]
+    assert final is not None and final.errors == ["static:TimeoutError"]
+    assert final.llm_calls == 1
+    assert closed
 
 
 @pytest.mark.unit

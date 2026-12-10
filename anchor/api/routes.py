@@ -15,6 +15,7 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterable
+from contextlib import aclosing
 from typing import Annotated, Any, Literal
 
 from fastapi import (
@@ -31,7 +32,7 @@ from fastapi import (
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 
-from anchor.api.deps import AdminPrincipalDep, EngineDep, PrincipalDep, require_admin
+from anchor.api.deps import AdminDep, AdminPrincipalDep, EngineDep, PrincipalDep, require_admin
 from anchor.api.schemas import (
     AnswerRequest,
     AutoTuneRequest,
@@ -61,6 +62,7 @@ from anchor.core.models import (
     ChunkRecord,
     DocumentInput,
     DocumentRecord,
+    JobRecord,
     Principal,
     SearchResponse,
     new_id,
@@ -68,6 +70,7 @@ from anchor.core.models import (
 from anchor.eval.autotune import run_autotune
 from anchor.eval.runner import EvalItem, evaluate_engine
 from anchor.eval.synthetic import estimate_synthetic_cost, generate_synthetic_eval_items
+from anchor.ingest.parsers import ParsedDocument, ParsedSegment
 from anchor.ingest.pipeline import IngestResult
 from anchor.sdk.engine import AnchorEngine, _JobFailed
 from anchor.security.acl import can_manage_document, is_principal_authorized
@@ -151,7 +154,10 @@ async def _guarded_ingest(
         )
     doc_input.document_id = document_id
     try:
-        res = await engine.ingest(doc_input)
+        res = await engine.ingest(
+            doc_input, expected_owner=None if principal.is_admin else principal.user_id,
+            expected_revision=existing.revision if existing is not None else "absent",
+        )
     except IngestionError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     await engine.audit_logger.record(
@@ -195,7 +201,7 @@ async def prometheus_metrics(request: Request, engine: EngineDep) -> str:
 
 
 @v1_router.get("/metrics")
-async def json_metrics(engine: EngineDep, principal: AdminPrincipalDep) -> dict[str, Any]:
+async def json_metrics(engine: EngineDep, _admin: AdminDep) -> dict[str, Any]:
     return {
         "metrics": engine.metrics.summary(),
         "cache": await engine.cache.stats(),
@@ -413,12 +419,14 @@ async def delete_document(
     principal: PrincipalDep,
     collection_id: Annotated[CollectionId, Query()] = "default",
 ) -> dict[str, Any]:
-    await _load_document_for_write(engine, principal, collection_id, document_id)
+    doc = await _load_document_for_write(engine, principal, collection_id, document_id)
     deleted = await engine.delete_document(
         document_id,
         tenant_id=principal.tenant_id,
         collection_id=collection_id,
         actor=principal.user_id,
+        expected_owner=None if principal.is_admin else principal.user_id,
+        expected_revision=doc.revision,
     )
     return {"deleted": deleted}
 
@@ -433,6 +441,8 @@ async def delete_documents_filtered(
 ) -> dict[str, Any]:
     if not source_uri and not owner_id:
         raise HTTPException(status_code=422, detail="Provide source_uri and/or owner_id")
+    if source_uri and owner_id:
+        raise HTTPException(status_code=422, detail="Choose one deletion selector")
     if source_uri and not principal.is_admin:
         raise HTTPException(status_code=403, detail="Deleting by source requires tenant admin")
     if owner_id and owner_id != principal.user_id and not principal.is_admin:
@@ -472,7 +482,9 @@ async def update_document_acl(
         # Ownership transfer is an admin action; owners can only change who else has access.
         new_acl = new_acl.model_copy(update={"owner_id": doc.acl.owner_id})
     ok = await engine.store.update_document_acl(
-        principal.tenant_id, collection_id, document_id, new_acl.model_dump()
+        principal.tenant_id, collection_id, document_id, new_acl.model_dump(),
+        expected_owner=None if principal.is_admin else principal.user_id,
+        expected_revision=doc.revision,
     )
     if not ok:
         raise HTTPException(status_code=404, detail="Document not found")
@@ -502,7 +514,7 @@ async def register_source(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    record = await engine.jobs.upsert_source(
+    record = await engine.register_source(
         tenant_id=principal.tenant_id,
         source_id=req.source_id,
         source_type=req.source_type,
@@ -521,12 +533,16 @@ async def list_sources(engine: EngineDep, principal: AdminPrincipalDep) -> dict[
 async def delete_source(
     source_id: str, engine: EngineDep, principal: AdminPrincipalDep
 ) -> dict[str, Any]:
-    return {"deleted": await engine.jobs.delete_source(principal.tenant_id, source_id)}
+    return {"deleted": await engine.delete_source(principal.tenant_id, source_id)}
 
 
-async def _run_sync(engine: AnchorEngine, principal: Principal, source: dict[str, Any]) -> dict[str, Any]:
+async def _run_sync(engine: AnchorEngine, principal: Principal, source: dict[str, Any], retry: JobRecord | None = None) -> dict[str, Any]:
     try:
-        job, summary = await engine.run_source_sync_job(tenant_id=principal.tenant_id, source=source)
+        job, summary = await engine.run_source_sync_job(
+            tenant_id=principal.tenant_id, source=source, retry=retry, registered_only=True,
+        )
+    except ValidationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except _JobFailed as exc:
         cause = exc.cause
         code = 403 if isinstance(cause, AuthorizationError) else 422
@@ -545,6 +561,13 @@ async def sync_source(
     return await _run_sync(engine, principal, src)
 
 
+def _public_job(job: JobRecord) -> dict[str, Any]:
+    result = job.model_dump(mode="json")
+    if result.get("error_message"):
+        result["error_message"] = "Source synchronization failed"
+    return result
+
+
 @v1_router.get("/jobs")
 async def list_jobs(
     engine: EngineDep,
@@ -553,7 +576,7 @@ async def list_jobs(
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> dict[str, Any]:
     jobs = await engine.jobs.list_jobs(principal.tenant_id, collection_id=collection_id, limit=limit)
-    return {"jobs": [j.model_dump(mode="json") for j in jobs]}
+    return {"jobs": [_public_job(j) for j in jobs]}
 
 
 @v1_router.get("/jobs/{job_id}")
@@ -561,7 +584,7 @@ async def get_job(job_id: str, engine: EngineDep, principal: PrincipalDep) -> di
     job = await engine.jobs.get(job_id)
     if job is None or job.tenant_id != principal.tenant_id:
         raise HTTPException(status_code=404, detail="Job not found")
-    return {"job": job.model_dump(mode="json")}
+    return {"job": _public_job(job)}
 
 
 @v1_router.post("/jobs/{job_id}/retry")
@@ -569,15 +592,16 @@ async def retry_job(job_id: str, engine: EngineDep, principal: AdminPrincipalDep
     existing = await engine.jobs.get(job_id)
     if existing is None or existing.tenant_id != principal.tenant_id:
         raise HTTPException(status_code=404, detail="Job not found")
-    if existing.status not in {"failed", "dead_letter", "pending"}:
+    if existing.status not in {"failed", "pending", "dead_letter"}:
         raise HTTPException(status_code=409, detail=f"Job is {existing.status}; nothing to retry")
     if existing.job_type != "source_sync":
         raise HTTPException(status_code=422, detail=f"Unsupported job type {existing.job_type!r}")
     src = await engine.jobs.get_source(principal.tenant_id, str(existing.payload.get("source_id")))
     if src is None:
         raise HTTPException(status_code=404, detail="Source for this job no longer exists")
-    await engine.jobs.mark_completed(existing.job_id, {"superseded": True})
-    result = await _run_sync(engine, principal, src)
+    if existing.status in {"failed", "dead_letter"}:
+        await engine.jobs.retry_job(existing.job_id)
+    result = await _run_sync(engine, principal, src, retry=existing)
     return {"retried_from": job_id, **result}
 
 
@@ -621,7 +645,7 @@ async def answer_stream(
     req: AnswerRequest, engine: EngineDep, principal: PrincipalDep
 ) -> AsyncIterable[ServerSentEvent]:
     try:
-        async for ev_name, payload in engine.stream_answer(
+        stream = engine.stream_answer(
             req.query,
             principal=principal,
             collection_id=req.collection_id,
@@ -629,8 +653,10 @@ async def answer_stream(
             conversation_history=req.history_dicts(),
             temperature=req.temperature,
             max_tokens=req.max_tokens,
-        ):
-            yield ServerSentEvent(data=payload, event=ev_name)
+        )
+        async with aclosing(stream):
+            async for ev_name, payload in stream:
+                yield ServerSentEvent(data=payload, event=ev_name)
     except Exception as exc:
         fallback = _fallback_answer(exc)
         yield ServerSentEvent(data={"message": fallback.degradation_reason}, event="error")
@@ -675,7 +701,7 @@ async def openai_chat_completions(
 
             yield _chunk({"role": "assistant"}, None)
             try:
-                async for ev_name, payload in engine.stream_answer(
+                stream = engine.stream_answer(
                     query,
                     principal=principal,
                     collection_id=req.collection_id,
@@ -683,22 +709,24 @@ async def openai_chat_completions(
                     conversation_history=history,
                     temperature=req.temperature,
                     max_tokens=req.max_tokens,
-                ):
-                    if ev_name == "token":
-                        yield _chunk({"content": payload.get("text", "")}, None)
-                    elif ev_name == "done":
-                        yield _chunk(
-                            {},
-                            "stop",
-                            {
-                                "trace_id": payload.get("trace_id"),
-                                "lane": payload.get("lane"),
-                                "index_generation": payload.get("index_generation"),
-                                "citations": payload.get("citations", []),
-                                "degraded": payload.get("degraded", False),
-                                "verified": payload.get("verified", True),
-                            },
-                        )
+                )
+                async with aclosing(stream):
+                    async for ev_name, payload in stream:
+                        if ev_name == "token":
+                            yield _chunk({"content": payload.get("text", "")}, None)
+                        elif ev_name == "done":
+                            yield _chunk(
+                                {},
+                                "stop",
+                                {
+                                    "trace_id": payload.get("trace_id"),
+                                    "lane": payload.get("lane"),
+                                    "index_generation": payload.get("index_generation"),
+                                    "citations": payload.get("citations", []),
+                                    "degraded": payload.get("degraded", False),
+                                    "verified": payload.get("verified", True),
+                                },
+                            )
             except Exception as exc:
                 fallback = _fallback_answer(exc)
                 yield _chunk({"content": fallback.answer}, "stop", {"degraded": True})
@@ -732,7 +760,7 @@ async def openai_chat_completions(
                 "finish_reason": "stop",
             }
         ],
-        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        "usage": None,
         "anchor": {
             "trace_id": ans.trace_id,
             "lane": ans.lane,
@@ -823,16 +851,45 @@ async def trigger_autotune(
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"Invalid eval item: {exc}") from exc
     doc_inputs: list[DocumentInput] = []
+    parsed_documents: dict[str, ParsedDocument] = {}
+    collection = await engine.store.get_collection(principal.tenant_id, req.collection_id)
+    if collection is not None:
+        collection = collection.model_copy(deep=True)
     for d in await engine.store.list_documents(
         principal.tenant_id, req.collection_id, limit=req.max_documents
     ):
         chunks = await engine.store.get_document_chunks(
-            principal.tenant_id, req.collection_id, d.document_id
+            principal.tenant_id, req.collection_id, d.document_id, generation_id=d.generation_id
         )
         parents = [c for c in chunks if c.is_parent]
         body = parents or [c for c in chunks if not c.is_parent]
-        text = "\n\n".join(c.text for c in sorted(body, key=lambda c: c.position))
-        if text:
+        segments: list[ParsedSegment] = []
+        previous: ChunkRecord | None = None
+        chunker = engine.config.ingestion.chunker
+        max_overlap = min(chunker.overlap * 2, chunker.parent_size // 4) if parents else chunker.overlap
+        for chunk in sorted(body, key=lambda c: c.position):
+            is_table = bool(chunk.metadata.get("is_table"))
+            overlap = 0
+            same_segment = False
+            if previous is not None:
+                same_segment = (chunk.page, chunk.section_path, chunk.metadata) == (
+                    previous.page, previous.section_path, previous.metadata,
+                )
+            if previous is not None and same_segment:
+                cap = min(len(previous.text), len(chunk.text), max_overlap)
+                overlap = next((n for n in range(cap, 0, -1) if previous.text.endswith(chunk.text[:n])), 0)
+            if same_segment and (overlap or not is_table):
+                segments[-1].text += chunk.text[overlap:] if overlap else "\n\n" + chunk.text
+            else:
+                segments.append(ParsedSegment(
+                    text=chunk.text, page=chunk.page, section_path=chunk.section_path,
+                    is_table=is_table, metadata=chunk.metadata,
+                ))
+            previous = chunk
+        if segments:
+            parsed_documents[d.document_id] = ParsedDocument(
+                segments=segments, mime_type=d.mime_type, parser_tier_used="indexed",
+            )
             doc_inputs.append(
                 DocumentInput(
                     document_id=d.document_id,
@@ -840,19 +897,27 @@ async def trigger_autotune(
                     collection_id=d.collection_id,
                     source_uri=d.source_uri,
                     display_name=d.display_name,
-                    content=text,
-                    mime_type="text/markdown",
+                    public_url=d.public_url,
+                    mime_type=d.mime_type,
                     metadata=d.metadata,
                     acl=d.acl,
                 )
             )
+    trial_config = engine.config.model_copy(deep=True)
+    if collection != await engine.store.get_collection(principal.tenant_id, req.collection_id):
+        raise HTTPException(status_code=409, detail="Collection changed while preparing AutoTune")
+    if collection is not None:
+        trial_config.security.allowed_provider_policies = [
+            p for p in trial_config.security.allowed_provider_policies if p in collection.allowed_provider_policies
+        ]
     tune = await run_autotune(
-        base_config=engine.config,
+        base_config=trial_config,
         documents=doc_inputs,
         eval_items=items,
         collection_id=req.collection_id,
         tenant_id=principal.tenant_id,
         max_trials=req.max_trials,
+        parsed_documents=parsed_documents,
     )
     return tune.model_dump(mode="json")
 
@@ -915,7 +980,7 @@ async def admin_purge_generations(
     collection_id: Annotated[CollectionId, Query()] = "default",
     keep_retired: Annotated[int, Query(ge=0, le=100)] = 1,
 ) -> dict[str, Any]:
-    purged = await engine.store.purge_generations(tenant_id, collection_id, keep_retired=keep_retired)
+    purged = await engine.purge_generations(tenant_id, collection_id, keep_retired=keep_retired)
     return {"purged": purged}
 
 

@@ -31,6 +31,10 @@ class GenerationNotFoundError(AnchorError):
     """Raised when a requested index generation does not exist."""
 
 
+class DocumentConflictError(AnchorError):
+    """Raised when a document changes after the caller authorizes a write."""
+
+
 class IngestionError(AnchorError):
     """Raised when parsing, chunking, or indexing fails critically."""
 

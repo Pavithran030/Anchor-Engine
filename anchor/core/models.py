@@ -18,6 +18,7 @@ OnUnsupportedPolicy = Literal["abstain", "regenerate", "warn"]
 Visibility = Literal["public", "private", "restricted"]
 JobStatus = Literal["pending", "running", "completed", "failed", "dead_letter"]
 GenerationStatus = Literal["building", "active", "retired", "failed"]
+DocumentRevision = str
 
 
 def default_data_policies() -> list[DataPolicy]:
@@ -74,6 +75,7 @@ class DocumentInput(BaseModel):
     tenant_id: str = "default"
     collection_id: str = "default"
     source_uri: str = "inline://document"
+    parser_filename: str | None = None
     display_name: str = "Untitled Document"
     public_url: str | None = None
     content: str | bytes = ""
@@ -101,6 +103,12 @@ class DocumentRecord(BaseModel):
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
     deleted: bool = False
+
+    @property
+    def revision(self) -> DocumentRevision:
+        data = self.model_dump(mode="json", exclude={"created_at", "updated_at"})
+        data["updated_at"] = self.updated_at.astimezone(UTC).isoformat()
+        return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
 class ChunkRecord(BaseModel):

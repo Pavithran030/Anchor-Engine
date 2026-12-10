@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -85,6 +86,7 @@ class QueryState:
     grader_failure_policy: str = "fail_open"
     candidates: list[ScoredChunk] = field(default_factory=list)
     relevant_chunks: list[ScoredChunk] = field(default_factory=list)
+    evidence: dict[str, str] = field(default_factory=dict)
     rewrite_history: list[str] = field(default_factory=list)
     llm_calls: int = 0
     flags: QueryOutcomeFlags = field(default_factory=QueryOutcomeFlags)
@@ -168,6 +170,9 @@ class CRAGController:
         trace_id = new_id("tr")
         start = time.perf_counter()
         col = await self.store.get_collection(principal.tenant_id, collection_id)
+        self.config.check_retrieval_egress(
+            col.allowed_provider_policies if col else self.config.security.allowed_provider_policies, rerank=True
+        )
         gen_id = col.active_generation_id if col else "none"
         ver = col.version_fingerprint if col else "empty"
 
@@ -196,6 +201,7 @@ class CRAGController:
                 candidates_per_arm=lane_cfg.candidates,
                 top_k=final_top_k,
                 metadata_filter=metadata_filter,
+                generation_id=gen_id,
                 require_acl=(self.config.security.acl == "required"),
             )
             detail["hits"] = len(results)
@@ -227,17 +233,20 @@ class CRAGController:
         collection_id: str,
         metadata_filter: dict[str, Any] | None,
         conversation_history: list[dict[str, str]] | None,
+        use_cache: bool,
     ) -> tuple[QueryState, AnswerResponse | None, list[Citation], str]:
         trace_id = new_id("tr")
         is_multi_turn = bool(conversation_history and len(conversation_history) > 0)
         col = await self.store.get_collection(principal.tenant_id, collection_id)
+        self.config.check_retrieval_egress(
+            col.allowed_provider_policies if col else self.config.security.allowed_provider_policies, rerank=True
+        )
         gen_id = col.active_generation_id if col else "none"
         ver = col.version_fingerprint if col else "empty"
-        allowed_policies: list[DataPolicy] = (
-            list(col.allowed_provider_policies)
-            if col
-            else list(self.config.security.allowed_provider_policies)
-        )
+        allowed_policies = [
+            policy for policy in self.config.security.allowed_provider_policies
+            if col is None or policy in col.allowed_provider_policies
+        ]
         tau = self.config.resolved_confidence_threshold(
             col.calibrated_confidence_threshold if col else None
         )
@@ -271,7 +280,7 @@ class CRAGController:
 
         # 1. Semantic cache gate (bypassed on multi-turn)
         q_embedding: list[float] | None = None
-        if self.config.cache.semantic.enabled and not is_multi_turn and col is not None:
+        if self.config.cache.semantic.enabled and use_cache and not is_multi_turn and col is not None:
             with self.traces.span(trace_id, "cache_gate") as detail:
                 q_embedding = await self.retriever.embedder.embed_query(query)
                 cached = await self.cache.get(
@@ -285,6 +294,11 @@ class CRAGController:
                 detail["hit"] = cached is not None
             if cached is not None:
                 cached.trace_id = trace_id
+                cached.llm_calls = 0
+                cached.rewrite_history = []
+                cached.timings_ms = {}
+                trace = self.traces.get_trace(trace_id)
+                cached.steps = trace.steps if trace else []
                 await self._record_audit(
                     principal=principal,
                     collection_id=collection_id,
@@ -343,6 +357,7 @@ class CRAGController:
                         candidates_per_arm=lane_cfg.candidates,
                         top_k=lane_cfg.top_k,
                         metadata_filter=metadata_filter,
+                        generation_id=gen_id,
                         require_acl=require_acl,
                     )
                     detail["agentic_subqueries"] = ag_trace.subqueries
@@ -355,6 +370,7 @@ class CRAGController:
                         candidates_per_arm=lane_cfg.candidates,
                         top_k=lane_cfg.top_k,
                         metadata_filter=metadata_filter,
+                        generation_id=gen_id,
                         require_acl=require_acl,
                         query_embedding=(q_embedding if retries == 0 else None),
                     )
@@ -366,7 +382,7 @@ class CRAGController:
             with self.traces.span(trace_id, "confidence_gate", {"top_score": round(top_score, 4), "tau": tau}) as detail:
                 bypass_grader = bool(hits) and (
                     lane_cfg.grading == "none"
-                    or not has_llm
+                    or (not has_llm and state.grader_failure_policy == "fail_open")
                     or (lane_cfg.grading != "always" and top_score >= tau)
                 )
                 detail["bypassed"] = bypass_grader
@@ -438,7 +454,16 @@ class CRAGController:
             scored_chunks=state.relevant_chunks,
             require_acl=require_acl,
         )
+        state.evidence = built.evidence
         return state, None, built.citations, built.formatted_context
+
+    def _finish_answer(self, response: AnswerResponse, started: float) -> AnswerResponse:
+        latency = round((time.perf_counter() - started) * 1000, 3)
+        response.timings_ms["total_ms"] = latency
+        labels: dict[str, str] = {"lane": response.lane}
+        self.traces.metrics.inc_counter("anchor_queries_total", labels)
+        self.traces.metrics.observe_histogram("anchor_query_latency_ms", latency, labels)
+        return response
 
     async def run(
         self,
@@ -458,9 +483,10 @@ class CRAGController:
             collection_id=collection_id,
             metadata_filter=metadata_filter,
             conversation_history=conversation_history,
+            use_cache=not metadata_filter and temperature == 0.0 and max_tokens == 1024,
         )
         if short_circuit is not None:
-            return short_circuit
+            return self._finish_answer(short_circuit, t0)
 
         if state.lane == "no_retrieval":
             messages = build_no_retrieval_messages(query)
@@ -483,7 +509,7 @@ class CRAGController:
                 provider_used = "local_rule"
             total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             trace_obj = self.traces.get_trace(state.trace_id)
-            return AnswerResponse(
+            response = AnswerResponse(
                 trace_id=state.trace_id,
                 lane="no_retrieval",
                 index_generation=state.index_generation,
@@ -496,6 +522,8 @@ class CRAGController:
                 steps=trace_obj.steps if trace_obj else [],
                 flags=state.flags,
             )
+
+            return self._finish_answer(response, t0)
 
         messages = build_grounded_messages(
             query=query,
@@ -522,22 +550,21 @@ class CRAGController:
 
         # Claim verification (verbatim extractive fallback is grounded by construction)
         with self.traces.span(state.trace_id, "verify") as detail:
-            if gen_res.extractive_fallback:
+            if gen_res.extractive_fallback or gen_res.provider_used == "none":
                 ver_res = self.verifier.verify(
                     gen_res.text,
-                    [sc.chunk for sc in state.relevant_chunks],
-                    citations,
+                    [], citations, evidence=state.evidence,
                 )
                 ver_res.abstained = False
                 ver_res.final_answer = gen_res.text
             else:
                 ver_res = self.verifier.verify(
                     gen_res.text,
-                    [sc.chunk for sc in state.relevant_chunks],
-                    citations,
+                    [], citations, evidence=state.evidence,
                 )
             if (
                 not gen_res.extractive_fallback
+                and gen_res.provider_used != "none"
                 and not ver_res.verified
                 and self.config.generation.verify.on_unsupported == "regenerate"
             ):
@@ -558,14 +585,15 @@ class CRAGController:
                 gen_res = regen  # report the provider/fallback of the answer actually returned
                 state.flags.extractive_fallback = regen.extractive_fallback
                 ver_res = self.verifier.verify(
-                    regen.text, [sc.chunk for sc in state.relevant_chunks], citations
+                    regen.text, [], citations, evidence=state.evidence
                 )
-                if regen.extractive_fallback:
+                if regen.extractive_fallback or regen.provider_used == "none":
                     ver_res.abstained = False
                     ver_res.final_answer = regen.text
             detail.update({"verified": ver_res.verified, "abstained": ver_res.abstained})
 
-        if ver_res.abstained:
+        unavailable = gen_res.provider_used == "none"
+        if ver_res.abstained or unavailable:
             state.flags.degraded = True
 
         total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -577,8 +605,8 @@ class CRAGController:
             collection_version=state.collection_version,
             answer=ver_res.final_answer,
             citations=citations,
-            degraded=ver_res.abstained,
-            degradation_reason="verification_abstain" if ver_res.abstained else None,
+            degraded=state.flags.degraded,
+            degradation_reason="provider_unavailable" if unavailable else "verification_abstain" if ver_res.abstained else None,
             extractive_fallback=gen_res.extractive_fallback,
             cache_hit=False,
             provider_used=gen_res.provider_used,
@@ -592,7 +620,8 @@ class CRAGController:
         )
 
         if (
-            state.flags.is_cacheable()
+            not metadata_filter and temperature == 0.0 and max_tokens == 1024
+            and state.flags.is_cacheable()
             and ver_res.verified
             and self.config.cache.semantic.enabled
         ):
@@ -617,11 +646,7 @@ class CRAGController:
             chunk_ids=[c.chunk_id for c in citations],
             outcome="abstained" if ver_res.abstained else "ok",
         )
-        self.traces.metrics.inc_counter("anchor_queries_total", {"lane": state.lane})
-        self.traces.metrics.observe_histogram(
-            "anchor_query_latency_ms", total_ms, {"lane": state.lane}
-        )
-        return response
+        return self._finish_answer(response, t0)
 
     async def stream(
         self,
@@ -633,7 +658,7 @@ class CRAGController:
         conversation_history: list[dict[str, str]] | None = None,
         temperature: float = 0.0,
         max_tokens: int = 1024,
-    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+    ) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
         """Yield SSE pipeline events: ('step', ...), ('token', ...), ('done', ...)."""
         t0 = time.perf_counter()
         state, short_circuit, citations, formatted_context = await self._prepare_context(
@@ -642,6 +667,7 @@ class CRAGController:
             collection_id=collection_id,
             metadata_filter=metadata_filter,
             conversation_history=conversation_history,
+            use_cache=not metadata_filter and temperature == 0.0 and max_tokens == 1024,
         )
         trace_obj = self.traces.get_trace(state.trace_id)
         for step in (trace_obj.steps if trace_obj else []):
@@ -650,34 +676,36 @@ class CRAGController:
         if short_circuit is not None:
             if short_circuit.answer:
                 yield "token", {"text": short_circuit.answer}
-            yield "done", short_circuit.model_dump(mode="json")
+            yield "done", self._finish_answer(short_circuit, t0).model_dump(mode="json")
             return
 
         if state.lane == "no_retrieval":
             if self.cascade._eligible_providers(state.allowed_policies):
                 messages = build_no_retrieval_messages(query)
-                async for tok, final_res in self.cascade.stream_with_fallback(
+                stream = self.cascade.stream_with_fallback(
                     messages=messages,
                     allowed_policies=state.allowed_policies,
                     citations=[],
                     temperature=temperature,
                     max_tokens=max_tokens,
-                ):
-                    if tok:
-                        yield "token", {"text": tok}
-                    if final_res is not None:
-                        resp = AnswerResponse(
-                            trace_id=state.trace_id,
-                            lane="no_retrieval",
-                            index_generation=state.index_generation,
-                            collection_version=state.collection_version,
-                            answer=final_res.text,
-                            citations=[],
-                            provider_used=final_res.provider_used,
-                            llm_calls=final_res.llm_calls,
-                            timings_ms={"total_ms": round((time.perf_counter() - t0) * 1000.0, 3)},
-                        )
-                        yield "done", resp.model_dump(mode="json")
+                )
+                async with aclosing(stream):
+                    async for tok, final_res in stream:
+                        if tok:
+                            yield "token", {"text": tok}
+                        if final_res is not None:
+                            resp = AnswerResponse(
+                                trace_id=state.trace_id,
+                                lane="no_retrieval",
+                                index_generation=state.index_generation,
+                                collection_version=state.collection_version,
+                                answer=final_res.text,
+                                citations=[],
+                                provider_used=final_res.provider_used,
+                                llm_calls=final_res.llm_calls,
+                                timings_ms={"total_ms": round((time.perf_counter() - t0) * 1000.0, 3)},
+                            )
+                            yield "done", self._finish_answer(resp, t0).model_dump(mode="json")
                 return
             greeting = "Hello! I am Anchor, your grounded RAG assistant. Ask me any question about your indexed collections."
             yield "token", {"text": greeting}
@@ -691,7 +719,7 @@ class CRAGController:
                 provider_used="local_rule",
                 timings_ms={"total_ms": round((time.perf_counter() - t0) * 1000.0, 3)},
             )
-            yield "done", resp.model_dump(mode="json")
+            yield "done", self._finish_answer(resp, t0).model_dump(mode="json")
             return
 
         messages = build_grounded_messages(
@@ -704,17 +732,19 @@ class CRAGController:
         live_stream = verify_cfg.mode != "strict" or verify_cfg.on_unsupported == "warn"
         yield "step", {"node": "generate", "status": "started", "duration_ms": 0.0, "detail": {}}
         final_cascade = None
-        async for tok, res in self.cascade.stream_with_fallback(
+        stream = self.cascade.stream_with_fallback(
             messages=messages,
             allowed_policies=state.allowed_policies,
             citations=citations,
             temperature=temperature,
             max_tokens=max_tokens,
-        ):
-            if tok and live_stream:
-                yield "token", {"text": tok}
-            if res is not None:
-                final_cascade = res
+        )
+        async with aclosing(stream):
+            async for tok, res in stream:
+                if tok and live_stream:
+                    yield "token", {"text": tok}
+                if res is not None:
+                    final_cascade = res
 
         if final_cascade is None:  # pragma: no cover - cascade always yields a final result
             final_cascade = CascadeResult(
@@ -729,10 +759,9 @@ class CRAGController:
 
         ver_res = self.verifier.verify(
             final_cascade.text,
-            [sc.chunk for sc in state.relevant_chunks],
-            citations,
+            [], citations, evidence=state.evidence,
         )
-        if final_cascade.extractive_fallback:
+        if final_cascade.extractive_fallback or final_cascade.provider_used == "none":
             ver_res.abstained = False
             ver_res.final_answer = final_cascade.text
         elif not ver_res.verified and verify_cfg.on_unsupported == "regenerate":
@@ -754,12 +783,13 @@ class CRAGController:
             final_cascade = regen
             state.flags.extractive_fallback = regen.extractive_fallback
             ver_res = self.verifier.verify(
-                regen.text, [sc.chunk for sc in state.relevant_chunks], citations
+                regen.text, [], citations, evidence=state.evidence
             )
-            if regen.extractive_fallback:
+            if regen.extractive_fallback or regen.provider_used == "none":
                 ver_res.abstained = False
                 ver_res.final_answer = regen.text
-        if ver_res.abstained:
+        unavailable = final_cascade.provider_used == "none"
+        if ver_res.abstained or unavailable:
             state.flags.degraded = True
         if not live_stream and ver_res.final_answer:
             yield "token", {"text": ver_res.final_answer}
@@ -773,8 +803,8 @@ class CRAGController:
             collection_version=state.collection_version,
             answer=ver_res.final_answer,
             citations=citations,
-            degraded=ver_res.abstained,
-            degradation_reason="verification_abstain" if ver_res.abstained else None,
+            degraded=state.flags.degraded,
+            degradation_reason="provider_unavailable" if unavailable else "verification_abstain" if ver_res.abstained else None,
             extractive_fallback=final_cascade.extractive_fallback,
             cache_hit=False,
             provider_used=final_cascade.provider_used,
@@ -787,7 +817,8 @@ class CRAGController:
             flags=state.flags,
         )
         if (
-            state.flags.is_cacheable()
+            not metadata_filter and temperature == 0.0 and max_tokens == 1024
+            and state.flags.is_cacheable()
             and ver_res.verified
             and self.config.cache.semantic.enabled
         ):
@@ -811,8 +842,4 @@ class CRAGController:
             chunk_ids=[c.chunk_id for c in citations],
             outcome="abstained" if ver_res.abstained else "ok",
         )
-        self.traces.metrics.inc_counter("anchor_queries_total", {"lane": state.lane})
-        self.traces.metrics.observe_histogram(
-            "anchor_query_latency_ms", total_ms, {"lane": state.lane}
-        )
-        yield "done", resp.model_dump(mode="json")
+        yield "done", self._finish_answer(resp, t0).model_dump(mode="json")

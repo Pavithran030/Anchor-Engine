@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import inspect
+import ipaddress
 import json
 import os
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
+from contextlib import suppress
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
 from anchor.core.config import ProviderSpec
-from anchor.core.errors import ProviderError
+from anchor.core.errors import ConfigError, ProviderError
 from anchor.core.models import DataPolicy
 
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
@@ -785,13 +788,29 @@ _VALID_POLICIES = {"local", "trusted-cloud", "public-free-tier"}
 def _env_policy(kind: str, default: DataPolicy) -> DataPolicy:
     """Read ``<KIND>_DATA_POLICY`` (e.g. GEMINI_DATA_POLICY=public-free-tier) from the env."""
     raw = os.environ.get(f"{kind.upper()}_DATA_POLICY", "").strip().lower()
+    if raw and raw not in _VALID_POLICIES:
+        raise ConfigError(f"Invalid {kind.upper()}_DATA_POLICY")
     if raw in _VALID_POLICIES:
         return raw  # type: ignore[return-value]
     return default
 
 
+def _canonical_provider(kind: str) -> str:
+    normalized = kind.strip().lower()
+    return {"google": "gemini", "openai_compatible": "openai"}.get(normalized, normalized)
+
+
+def _ollama_env_policy(base_url: str) -> DataPolicy:
+    host = urlsplit(base_url).hostname
+    is_loopback = host == "localhost"
+    if host and not is_loopback:
+        with suppress(ValueError):
+            is_loopback = ipaddress.ip_address(host).is_loopback
+    return _env_policy("ollama", "local" if is_loopback else "trusted-cloud")
+
+
 def _try_build_env_provider(kind: str) -> Any | None:
-    normalized = {"google": "gemini", "openai_compatible": "openai"}.get(kind, kind)
+    normalized = _canonical_provider(kind)
     provider: Any
     if normalized == "gemini":
         provider = GeminiProvider(policy=_env_policy("gemini", "trusted-cloud"))
@@ -816,11 +835,14 @@ def _try_build_env_provider(kind: str) -> Any | None:
         ollama_model = os.environ.get("OLLAMA_MODEL", "").strip()
         if not ollama_model:
             return None
-        return OllamaProvider(model=ollama_model)
+        base_url = os.environ.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434"
+        return OllamaProvider(model=ollama_model, base_url=base_url, policy=_ollama_env_policy(base_url))
     return None
 
 
-def auto_discover_providers(*, preferred_order: list[str] | None = None) -> list[Any]:
+def auto_discover_providers(
+    *, preferred_order: list[str] | None = None, exclude: Iterable[str] = (),
+) -> list[Any]:
     """Discover configured LLM providers dynamically from loaded environment variables."""
     if preferred_order is not None:
         raw_order = preferred_order
@@ -832,11 +854,10 @@ def auto_discover_providers(*, preferred_order: list[str] | None = None) -> list
             else list(DEFAULT_PROVIDER_PREFERENCE)
         )
 
-    seen: set[str] = set()
+    seen = {_canonical_provider(name) for name in exclude}
     providers: list[Any] = []
     for item in raw_order:
-        key = item.strip().lower()
-        canonical = {"google": "gemini", "openai_compatible": "openai"}.get(key, key)
+        canonical = _canonical_provider(item)
         if not canonical or canonical in seen:
             continue
         seen.add(canonical)

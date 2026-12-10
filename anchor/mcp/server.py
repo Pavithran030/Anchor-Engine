@@ -22,7 +22,13 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
 
-from anchor.core.errors import AuthenticationError, IngestionError
+from anchor.core.errors import (
+    AuthenticationError,
+    AuthorizationError,
+    DocumentConflictError,
+    GenerationNotFoundError,
+    IngestionError,
+)
 from anchor.core.models import ACL, DocumentInput, Principal
 from anchor.sdk.engine import AnchorEngine
 from anchor.security.acl import can_manage_document, is_principal_authorized
@@ -93,11 +99,10 @@ class AnchorTokenVerifier:
 
     async def verify_token(self, token: str) -> AccessToken | None:
         try:
-            principal = (
-                self.auth.authenticate_bearer(token)
-                if token.count(".") == 2
-                else self.auth.authenticate_api_key(token)
-            )
+            try:
+                principal = self.auth.authenticate_api_key(token)
+            except AuthenticationError:
+                principal = self.auth.authenticate_bearer(token)
         except AuthenticationError:
             return None
         return AccessToken(
@@ -284,8 +289,11 @@ def create_mcp_server(
         ):
             return json.dumps({"error": "A document with this name exists and belongs to someone else"})
         try:
-            res = await active_engine.ingest(doc_input)
-        except IngestionError as exc:
+            res = await active_engine.ingest(
+                doc_input, expected_owner=None if caller.is_admin else caller.user_id,
+                expected_revision=existing.revision if existing is not None else "absent",
+            )
+        except (AuthorizationError, DocumentConflictError, GenerationNotFoundError, IngestionError) as exc:
             return json.dumps({"error": str(exc)})
         return json.dumps(
             {

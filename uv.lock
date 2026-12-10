@@ -78,7 +78,7 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.141.0" },
     { name = "httpx", specifier = ">=0.28.0" },
     { name = "lxml", specifier = ">=5.3.0" },
-    { name = "mcp", specifier = ">=1.2.0" },
+    { name = "mcp", specifier = ">=2.3.0" },
     { name = "numpy", specifier = ">=2.0.0" },
     { name = "onnxruntime", marker = "extra == 'local-ml'", specifier = ">=1.20.0" },
     { name = "openpyxl", specifier = ">=3.1.5" },
