@@ -1,5 +1,7 @@
 # Changelog
 
+The project now lives at [Pavithran030/anchor-rag](https://github.com/Pavithran030/anchor-rag). Use the current repository name to browse the source for [0.1.0](https://github.com/Pavithran030/anchor-rag/tree/v0.1.0) and [0.1.1](https://github.com/Pavithran030/anchor-rag/tree/v0.1.1). The GitHub repository was previously named `Anchor-Engine`. PyPI attestations record the repository and workflow identity used when each file was published.
+
 ## 0.1.1 (2026-12-09)
 
 Fixes from a full parallel code review of 0.1.0.

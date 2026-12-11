@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "anchor-rag"
 dynamic = ["version"]
-description = "Anchor: A standalone, drop-in, production-grade hybrid RAG engine with adaptive CRAG control, ACL-in-query security, and AutoTune."
+description = "Local-first hybrid RAG for Python with document access controls and cited answers."
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
@@ -74,11 +74,11 @@ all = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/Pavithran030/Anchor-Engine"
-Source = "https://github.com/Pavithran030/Anchor-Engine"
-Issues = "https://github.com/Pavithran030/Anchor-Engine/issues"
-Changelog = "https://github.com/Pavithran030/Anchor-Engine/blob/main/CHANGELOG.md"
-Security = "https://github.com/Pavithran030/Anchor-Engine/blob/main/SECURITY.md"
+Homepage = "https://github.com/Pavithran030/anchor-rag"
+Source = "https://github.com/Pavithran030/anchor-rag"
+Issues = "https://github.com/Pavithran030/anchor-rag/issues"
+Changelog = "https://github.com/Pavithran030/anchor-rag/blob/main/CHANGELOG.md"
+Security = "https://github.com/Pavithran030/anchor-rag/blob/main/SECURITY.md"
 
 [project.scripts]
 anchor = "anchor.cli.main:app"
